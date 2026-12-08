@@ -1,13 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Index, IndexedSource, TextRange } from "./lsearch.ts";
 import { logSql, type SqlParameter } from "./sql.ts";
+import { ensureOllama, isRecord, MODEL, ollama } from "./ollama.ts";
 
-const MODEL = "qwen3-embedding:0.6b";
 const DIMENSIONS = 1024;
 const CHUNK_SIZE = 500;
 const OVERLAP = 100;
 const BATCH_SIZE = 8;
-const OLLAMA = "http://127.0.0.1:11434";
 const INSTRUCTION =
   "Retrieve passages from Chinese novels that match the described events, character relationships, and emotional changes.";
 
@@ -65,52 +64,6 @@ export function semanticWindows(body: string, window: number): TextRange[] {
   })).filter(({ start, end }) =>
     characters.slice(start, end).join("").trim().length > 0
   );
-}
-
-async function ollama(path: string, body?: unknown): Promise<unknown> {
-  let response: Response;
-  try {
-    response = await fetch(`${OLLAMA}${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(300_000),
-    });
-  } catch (error) {
-    throw new Error(
-      `Ollama request failed at ${OLLAMA}${path}. Ensure Ollama is running.`,
-      { cause: error },
-    );
-  }
-  if (!response.ok) {
-    throw new Error(
-      `Ollama ${path} failed (${response.status}): ${
-        (await response.text()).slice(0, 1000)
-      }`,
-    );
-  }
-  return await response.json();
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-async function modelDigest(): Promise<string> {
-  const data = await ollama("/api/tags");
-  if (!isRecord(data) || !Array.isArray(data.models)) {
-    throw new Error("Ollama returned an invalid model list.");
-  }
-  const model: unknown = data.models.find((value: unknown) =>
-    isRecord(value) && value.name === MODEL
-  );
-  if (!isRecord(model)) {
-    throw new Error(`Model ${MODEL} is missing. Run: ollama pull ${MODEL}`);
-  }
-  if (typeof model.digest !== "string" || !model.digest) {
-    throw new Error("Ollama returned an invalid model digest.");
-  }
-  return model.digest;
 }
 
 async function embed(input: string[]): Promise<Float32Array[]> {
@@ -225,7 +178,7 @@ export async function semanticSearch(
   db.exec("COMMIT");
   const profile = JSON.stringify({
     model: MODEL,
-    digest: await modelDigest(),
+    digest: await ensureOllama(),
     dimensions: DIMENSIONS,
     chunkSize: CHUNK_SIZE,
     overlap: OVERLAP,

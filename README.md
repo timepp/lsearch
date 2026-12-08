@@ -82,7 +82,24 @@ deno run -A lsearch.ts --db "D:\books\library.db" -v
 
 ## 语义搜索
 
-确保本机 Ollama 服务运行，并下载模型：
+语义搜索会先检查本机 Ollama 服务和 `qwen3-embedding:0.6b`，按需要逐项询问：
+
+- Ollama 尚未安装：确认后通过
+  `winget install --id Ollama.Ollama --exact --source winget` 安装。Ollama
+  安装至少需要 4 GB 磁盘空间，winget 和安装器保留各自的协议与权限确认。
+- Ollama 已安装但服务不可用：确认后在 `http://127.0.0.1:11434`
+  启动后台服务，服务在搜索结束后继续运行。程序等待服务就绪，输出进程 PID
+  和日志位置； 启动日志保存于 `%LOCALAPPDATA%\lsearch\`。
+- Qwen 模型缺失：确认后下载 `qwen3-embedding:0.6b`，约 639 MB，
+  下载完成后核验模型可用性和 digest，再继续检索。
+
+确认提示使用 `[y/N]`，输入 `y` 或 `yes`
+同意；拒绝或缺少交互式输入时终止本次语义搜索并给出提示。
+已有服务和模型直接复用。Windows 的自动安装需要可用的 winget；
+其他系统可以先手动安装并运行
+Ollama，再按提示下载模型。关键词搜索和数据库状态查看独立运行。
+
+也可以提前运行 Ollama 并下载模型：
 
 ```powershell
 ollama pull qwen3-embedding:0.6b
