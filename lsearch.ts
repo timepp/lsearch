@@ -1,23 +1,26 @@
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { createSemanticSchema, semanticSearch } from "./semantic.ts";
+import { logSql } from "./sql.ts";
 
 const APPLICATION_ID = 0x4c535243;
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 export const MAX_GAP = 50;
 
 export type Query = string[][];
 
-export interface Occurrence {
-  group: number;
-  term: string;
+export interface TextRange {
   start: number;
   end: number;
 }
 
-export interface Match {
-  start: number;
-  end: number;
+export interface Occurrence extends TextRange {
+  group: number;
+  term: string;
+}
+
+export interface Match extends TextRange {
   occurrences: Occurrence[];
 }
 
@@ -31,6 +34,7 @@ export interface IndexedSource {
   id: number;
   path: string;
   aliases: string[];
+  sha256: string;
   body: string;
   reused: boolean;
 }
@@ -58,23 +62,23 @@ function encode(text: string): string {
   return Array.from(text, token).join(" ");
 }
 
-function openDatabase(path: string): DatabaseSync {
-  const db = new DatabaseSync(path);
+function openDatabase(path: string, readOnly = false): DatabaseSync {
+  const db = new DatabaseSync(path, { readOnly });
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-    db.exec("BEGIN IMMEDIATE");
+    db.exec(readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     const applicationId = db.prepare("PRAGMA application_id").get()
       ?.application_id;
+    let version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (
-      applicationId === 0 &&
-      db.prepare("PRAGMA user_version").get()?.user_version === 0 &&
+      !readOnly && applicationId === 0 &&
+      version === 0 &&
       !db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
       ).get()
     ) {
       db.exec(`
         PRAGMA application_id = ${APPLICATION_ID};
-        PRAGMA user_version = ${INDEX_VERSION};
         CREATE TABLE content (
           id INTEGER PRIMARY KEY,
           sha256 TEXT NOT NULL UNIQUE,
@@ -87,19 +91,24 @@ function openDatabase(path: string): DatabaseSync {
         CREATE INDEX source_content ON source(content_id);
         CREATE VIRTUAL TABLE postings USING fts5(body, content='', tokenize='ascii');
       `);
+      version = 2;
     } else {
       if (applicationId !== APPLICATION_ID) {
         throw new Error(`Existing file is not an lsearch index: ${path}`);
       }
       if (
-        db.prepare("PRAGMA user_version").get()?.user_version !== INDEX_VERSION
+        version !== 2 && version !== INDEX_VERSION
       ) {
         throw new Error(
           `Unsupported lsearch index version. Move aside this index to rebuild: ${path}`,
         );
       }
     }
-    db.exec("COMMIT");
+    if (!readOnly && version === 2) {
+      createSemanticSchema(db);
+      db.exec(`PRAGMA user_version = ${INDEX_VERSION}`);
+    }
+    if (!readOnly) db.exec("COMMIT");
     return db;
   } catch (error) {
     db.close();
@@ -117,14 +126,150 @@ function sourcePaths(db: DatabaseSync) {
     });
 }
 
+function printStatus(db: DatabaseSync, path: string, verbose: boolean): void {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version;
+  const files = sourcePaths(db);
+  const contents = new Map<number, {
+    sha256: string;
+    characters: number;
+    han: number;
+    paths: number;
+  }>();
+  let characters = 0;
+  let han = 0;
+  for (
+    const row of db.prepare("SELECT id, sha256, body FROM content ORDER BY id")
+      .iterate()
+  ) {
+    if (
+      typeof row.id !== "number" || typeof row.sha256 !== "string" ||
+      typeof row.body !== "string"
+    ) {
+      throw new Error("The lsearch index has invalid content metadata.");
+    }
+    let count = 0;
+    let chinese = 0;
+    for (const character of row.body) {
+      count++;
+      if (/\p{Script=Han}/u.test(character)) chinese++;
+    }
+    contents.set(row.id, {
+      sha256: row.sha256,
+      characters: count,
+      han: chinese,
+      paths: 0,
+    });
+    characters += count;
+    han += chinese;
+  }
+  for (const file of files) {
+    const content = contents.get(file.contentId);
+    if (!content) throw new Error("An indexed file has no stored content.");
+    content.paths++;
+  }
+  const profiles = new Map<string, {
+    id: number;
+    contents: number;
+    passages: number;
+    bytes: number;
+  }>();
+  const semantics = new Map<number, {
+    profile: number;
+    passages: number;
+    bytes: number;
+  }[]>();
+  const rows = version === 2 ? [] : db.prepare(`
+    SELECT i.content_id, i.profile, count(c.start_offset) AS passages,
+      coalesce(sum(length(c.embedding)), 0) AS vector_bytes
+    FROM semantic_index i
+    LEFT JOIN semantic_chunk c
+      ON c.content_id = i.content_id AND c.profile = i.profile
+    GROUP BY i.content_id, i.profile
+    ORDER BY i.profile, i.content_id
+  `).all();
+  let passages = 0;
+  let vectorBytes = 0;
+  for (const row of rows) {
+    if (
+      typeof row.content_id !== "number" || typeof row.profile !== "string" ||
+      typeof row.passages !== "number" ||
+      typeof row.vector_bytes !== "number" ||
+      !contents.has(row.content_id)
+    ) {
+      throw new Error("The lsearch index has invalid semantic metadata.");
+    }
+    let profile = profiles.get(row.profile);
+    if (!profile) {
+      profile = { id: profiles.size + 1, contents: 0, passages: 0, bytes: 0 };
+      profiles.set(row.profile, profile);
+    }
+    profile.contents++;
+    profile.passages += row.passages;
+    profile.bytes += row.vector_bytes;
+    const detail = {
+      profile: profile.id,
+      passages: row.passages,
+      bytes: row.vector_bytes,
+    };
+    const details = semantics.get(row.content_id);
+    if (details) details.push(detail);
+    else semantics.set(row.content_id, [detail]);
+    passages += row.passages;
+    vectorBytes += row.vector_bytes;
+  }
+  console.log(`Database: ${path}`);
+  console.log(`Schema version: ${version}`);
+  console.log(`Database size (bytes): ${Deno.statSync(path).size}`);
+  console.log(`Indexed files: ${files.length}`);
+  console.log(`Unique contents: ${contents.size}`);
+  console.log(`Characters (unique contents): ${characters}`);
+  console.log(`Han characters (unique contents): ${han}`);
+  console.log(`Semantic configurations: ${profiles.size}`);
+  console.log(`Contents with semantic index: ${semantics.size}`);
+  console.log(
+    `Contents without semantic index: ${contents.size - semantics.size}`,
+  );
+  console.log(`Semantic passages: ${passages}`);
+  console.log(`Semantic vector bytes: ${vectorBytes}`);
+  for (const [configuration, profile] of profiles) {
+    console.log(`Semantic profile ${profile.id}: ${configuration}`);
+    console.log(
+      `  Contents: ${profile.contents}; passages: ${profile.passages}; vector bytes: ${profile.bytes}`,
+    );
+  }
+  if (!verbose) return;
+  for (const file of files) {
+    const content = contents.get(file.contentId);
+    if (!content) throw new Error("An indexed file has no stored content.");
+    const details = semantics.get(file.contentId) ?? [];
+    console.log(`File: ${JSON.stringify(file.path)}`);
+    console.log(`  Content ID: ${file.contentId}`);
+    console.log(`  SHA-256: ${content.sha256}`);
+    console.log(`  Characters: ${content.characters}`);
+    console.log(`  Han characters: ${content.han}`);
+    console.log(`  Paths sharing content: ${content.paths}`);
+    console.log(
+      `  Semantic passages: ${
+        details.reduce((sum, detail) => sum + detail.passages, 0)
+      }`,
+    );
+    console.log(`  Semantic configurations: ${details.length}`);
+    for (const detail of details) {
+      console.log(
+        `  Semantic profile ${detail.profile}: ${detail.passages} passages; ${detail.bytes} vector bytes`,
+      );
+    }
+  }
+}
+
 export async function openIndex(
   filename?: string,
-  directory = Deno.cwd(),
+  database = join(Deno.cwd(), "lsearch.index"),
 ): Promise<Index> {
   const requestedPath = filename === undefined
     ? undefined
     : Deno.realPathSync(resolve(filename));
-  const path = join(resolve(directory), "lsearch.index");
+  const path = resolve(database);
   const db = openDatabase(path);
   try {
     const paths = requestedPath === undefined
@@ -213,13 +358,16 @@ export async function openIndex(
       else pathsByContent.set(source.contentId, [source.path]);
     }
     const rows = requestedPath === undefined
-      ? db.prepare("SELECT id, body FROM content").all()
+      ? db.prepare("SELECT id, sha256, body FROM content").all()
       : db.prepare(`
-        SELECT id, body FROM content
+        SELECT id, sha256, body FROM content
         WHERE id = (SELECT content_id FROM source WHERE path = ?)
       `).all(requestedPath);
     const sources = rows.map((row): IndexedSource => {
-      if (typeof row.id !== "number" || typeof row.body !== "string") {
+      if (
+        typeof row.id !== "number" || typeof row.body !== "string" ||
+        typeof row.sha256 !== "string"
+      ) {
         throw new Error("The lsearch index has invalid content metadata.");
       }
       const paths = pathsByContent.get(row.id);
@@ -231,6 +379,7 @@ export async function openIndex(
         id: row.id,
         path: sourcePath,
         aliases: paths.filter((path) => path !== sourcePath),
+        sha256: row.sha256,
         body: row.body,
         reused: !built.has(row.id),
       };
@@ -253,17 +402,12 @@ export function findOccurrences(
   documentId: number,
   verbose = false,
 ): Occurrence[] {
-  function logSql(sql: string, parameters: (string | number)[] = []): void {
-    if (verbose) {
-      console.error(`[SQL] ${sql} | parameters: ${JSON.stringify(parameters)}`);
-    }
-  }
   const expression = query.map((group) =>
     `(${group.map((term) => `"${encode(term)}"`).join(" OR ")})`
   ).join(" AND ");
   const filterSql =
     "SELECT 1 FROM postings WHERE postings MATCH ? AND rowid = ? LIMIT 1";
-  logSql(filterSql, [expression, documentId]);
+  logSql(filterSql, [expression, documentId], verbose);
   if (
     !db.prepare(filterSql).get(expression, documentId)
   ) {
@@ -271,7 +415,7 @@ export function findOccurrences(
   }
   const vocabularySql =
     "CREATE VIRTUAL TABLE IF NOT EXISTS temp.vocabulary USING fts5vocab(main, postings, 'instance')";
-  logSql(vocabularySql);
+  logSql(vocabularySql, [], verbose);
   db.exec(vocabularySql);
   const positionSql =
     "SELECT offset AS position FROM temp.vocabulary WHERE term = ? AND doc = ? ORDER BY offset";
@@ -281,7 +425,7 @@ export function findOccurrences(
     let values = positions.get(character);
     if (!values) {
       const parameter = token(character);
-      logSql(positionSql, [parameter, documentId]);
+      logSql(positionSql, [parameter, documentId], verbose);
       values = new Set(
         statement.all(parameter, documentId).map((row) => {
           if (typeof row.position !== "number") {
@@ -413,7 +557,7 @@ export function location(starts: number[], offset: number) {
 
 export function snippet(
   characters: string[],
-  match: Match,
+  match: TextRange & { occurrences?: readonly TextRange[] },
   color = false,
 ): string {
   function text(start: number, end: number): string {
@@ -423,7 +567,9 @@ export function snippet(
   const end = Math.min(characters.length, match.end + 30);
   const ranges: { start: number; end: number }[] = [];
   for (
-    const occurrence of [...match.occurrences].sort((a, b) => a.start - b.start)
+    const occurrence of [...(match.occurrences ?? [match])].sort((a, b) =>
+      a.start - b.start
+    )
   ) {
     const previous = ranges.at(-1);
     if (previous && occurrence.start <= previous.end) {
@@ -459,32 +605,109 @@ export async function main(
     options: {
       verbose: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
+      semantic: { type: "boolean" },
+      window: { type: "string" },
+      "top-k": { type: "string" },
+      db: { type: "string" },
     },
     allowPositionals: true,
   });
-  const usage = 'Usage: deno run -A lsearch.ts [-v] [<file>] "<query>"';
+  const usage =
+    'Usage: deno run -A lsearch.ts [-v] [--db <path>] [--semantic [--window N] [--top-k K]] [<file>] ["<query>"]';
   if (values.help && positionals.length === 0) {
     console.log(usage);
     console.log('Examples: "今天 出去", "今天 出去|回来"');
     console.log("Omit <file> to refresh and search all registered files.");
-    console.log("-v, --verbose: Print search SQL and parameters to stderr.");
+    console.log("Omit <query> to show read-only database status.");
+    console.log(
+      "-v, --verbose: Print search SQL, or include per-file status details.",
+    );
+    console.log("--db <path>: Database file (default ./lsearch.index).");
+    console.log(
+      "--semantic: Search by meaning with local qwen3-embedding:0.6b.",
+    );
+    console.log("--window N: Adjacent semantic chunks (default 1).");
+    console.log(
+      "--top-k K: Semantic results across all searched content (default 5).",
+    );
     console.log(
       "Whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 characters.",
     );
     return;
   }
   if (
-    positionals.length < 1 || positionals.length > 2 || values.help
+    positionals.length > 2 || values.help
   ) {
     throw new Error(usage);
   }
+  if (values.db !== undefined && !values.db.trim()) {
+    throw new Error("--db must contain a database file path.");
+  }
+  const database = resolve(directory, values.db ?? "lsearch.index");
+  if (positionals.length === 0) {
+    const db = openDatabase(database, true);
+    try {
+      printStatus(db, database, values.verbose === true);
+    } finally {
+      db.close();
+    }
+    return;
+  }
+  if (
+    !values.semantic &&
+    (values.window !== undefined || values["top-k"] !== undefined)
+  ) {
+    throw new Error("--window and --top-k require --semantic.");
+  }
   const filename = positionals.length === 2 ? positionals[0] : undefined;
-  const query = parseQuery(positionals[positionals.length - 1]);
-  const index = await openIndex(filename, directory);
+  const queryText = positionals[positionals.length - 1];
+  if (!queryText.trim()) throw new Error("Query must contain text.");
+  const query = values.semantic ? undefined : parseQuery(queryText);
+  const window = Number(values.window ?? 1);
+  const topK = Number(values["top-k"] ?? 5);
+  if (
+    !Number.isSafeInteger(window) || window < 1 ||
+    !Number.isSafeInteger(topK) || topK < 1
+  ) {
+    throw new Error("--window and --top-k must be positive safe integers.");
+  }
+  const index = await openIndex(filename, database);
   try {
     console.error(`Index: ${index.path}`);
     let total = 0;
     const color = Deno.stdout.isTerminal() && !Deno.noColor;
+    const printAliases = (source: IndexedSource): void => {
+      if (source.aliases.length) {
+        console.log(
+          `Shared content index with: ${
+            source.aliases.map((path) => JSON.stringify(path)).join(", ")
+          }`,
+        );
+      }
+    };
+    if (query === undefined) {
+      const matches = await semanticSearch(index, queryText, {
+        window,
+        topK,
+        verbose: values.verbose,
+      });
+      for (const match of matches) {
+        const { source } = match;
+        const characters = Array.from(source.body);
+        const { line, column } = location(lineStarts(characters), match.start);
+        printAliases(source);
+        console.log(
+          `${source.path}:${line}:${column} (similarity=${
+            match.score.toFixed(4)
+          })`,
+        );
+        console.log(snippet(characters, match, color));
+      }
+      console.log(
+        matches.length ? `${matches.length} semantic matches.` : "No matches.",
+      );
+      return;
+    }
     for (const source of index.sources) {
       console.error(
         `Content index ${source.reused ? "reused" : "built"}: ${source.path}`,
@@ -494,13 +717,7 @@ export async function main(
         query.length,
       );
       if (!matches.length) continue;
-      if (source.aliases.length) {
-        console.log(
-          `Shared content index with: ${
-            source.aliases.map((path) => JSON.stringify(path)).join(", ")
-          }`,
-        );
-      }
+      printAliases(source);
       const characters = Array.from(source.body);
       const starts = lineStarts(characters);
       for (const match of matches) {

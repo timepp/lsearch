@@ -18,7 +18,7 @@ async function search(body: string, text: string): Promise<Match[]> {
   try {
     const source = join(directory, "小说.txt");
     Deno.writeTextFileSync(source, body);
-    const index = await openIndex(source, directory);
+    const index = await openIndex(source, join(directory, "lsearch.index"));
     try {
       const query = parseQuery(text);
       return nearbyMatches(
@@ -151,15 +151,15 @@ Deno.test("cache is reused, detects same-size edits, and separates identical bas
   try {
     const source = join(directory, "book.txt");
     Deno.writeTextFileSync(source, "今天出去");
-    const first = await openIndex(source, directory);
+    const first = await openIndex(source, join(directory, "lsearch.index"));
     assert.equal(first.sources[0].reused, false);
     assert.equal(first.path, join(directory, "lsearch.index"));
     first.db.close();
-    const second = await openIndex(source, directory);
+    const second = await openIndex(source, join(directory, "lsearch.index"));
     assert.equal(second.sources[0].reused, true);
     second.db.close();
     Deno.writeTextFileSync(source, "明天回来");
-    const third = await openIndex(source, directory);
+    const third = await openIndex(source, join(directory, "lsearch.index"));
     assert.equal(third.sources[0].reused, false);
     assert.equal(third.sources[0].body, "明天回来");
     third.db.close();
@@ -167,7 +167,10 @@ Deno.test("cache is reused, detects same-size edits, and separates identical bas
     Deno.mkdirSync(child);
     const otherSource = join(child, "book.txt");
     Deno.writeTextFileSync(otherSource, "后天回来");
-    const fourth = await openIndex(otherSource, directory);
+    const fourth = await openIndex(
+      otherSource,
+      join(directory, "lsearch.index"),
+    );
     assert.equal(fourth.sources[0].reused, false);
     assert.equal(fourth.path, first.path);
     assert.equal(
@@ -187,10 +190,10 @@ Deno.test("identical content shares postings and editing an alias preserves othe
     const b = join(directory, "b.txt");
     Deno.writeTextFileSync(a, "今天出去");
     Deno.writeTextFileSync(b, "今天出去");
-    const first = await openIndex(a, directory);
+    const first = await openIndex(a, join(directory, "lsearch.index"));
     const originalId = first.sources[0].id;
     first.db.close();
-    const shared = await openIndex(b, directory);
+    const shared = await openIndex(b, join(directory, "lsearch.index"));
     try {
       assert.equal(shared.sources[0].id, originalId);
       assert.equal(shared.sources[0].path, Deno.realPathSync(b));
@@ -205,7 +208,7 @@ Deno.test("identical content shares postings and editing an alias preserves othe
       shared.db.close();
     }
     Deno.writeTextFileSync(a, "明天回来");
-    const changed = await openIndex(a, directory);
+    const changed = await openIndex(a, join(directory, "lsearch.index"));
     try {
       assert.notEqual(changed.sources[0].id, originalId);
       assert.deepEqual(changed.sources[0].aliases, []);
@@ -217,7 +220,7 @@ Deno.test("identical content shares postings and editing an alias preserves othe
     } finally {
       changed.db.close();
     }
-    const remaining = await openIndex(b, directory);
+    const remaining = await openIndex(b, join(directory, "lsearch.index"));
     try {
       assert.equal(remaining.sources[0].id, originalId);
       assert.equal(
@@ -229,7 +232,7 @@ Deno.test("identical content shares postings and editing an alias preserves othe
       remaining.db.close();
     }
     Deno.writeTextFileSync(b, "明天回来");
-    const reunited = await openIndex(b, directory);
+    const reunited = await openIndex(b, join(directory, "lsearch.index"));
     try {
       assert.equal(reunited.sources[0].reused, true);
       assert.deepEqual(reunited.sources[0].aliases, [Deno.realPathSync(a)]);
@@ -269,14 +272,17 @@ Deno.test("all-source searches refresh changed files and retain missing-file cac
     Deno.writeTextFileSync(a, "今天");
     Deno.writeTextFileSync(b, "出去");
     for (const path of [a, b]) {
-      const index = await openIndex(path, directory);
+      const index = await openIndex(path, join(directory, "lsearch.index"));
       index.db.close();
     }
     Deno.writeTextFileSync(a, "明天");
     const registeredB = Deno.realPathSync(b);
     Deno.removeSync(b);
     console.error = (message: string) => warnings.push(message);
-    const refreshed = await openIndex(undefined, directory);
+    const refreshed = await openIndex(
+      undefined,
+      join(directory, "lsearch.index"),
+    );
     try {
       assert.deepEqual(
         refreshed.sources.map((source) => source.body),
@@ -295,7 +301,10 @@ Deno.test("all-source searches refresh changed files and retain missing-file cac
       refreshed.db.close();
     }
     Deno.writeTextFileSync(b, "回来");
-    const restored = await openIndex(undefined, directory);
+    const restored = await openIndex(
+      undefined,
+      join(directory, "lsearch.index"),
+    );
     try {
       assert.deepEqual(
         restored.sources.map((source) => source.body),
@@ -353,20 +362,103 @@ Deno.test("CLI searches one file or all indexed content and identifies shared pa
   }
 });
 
+Deno.test("--db selects isolated databases using relative or absolute file paths", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-db-test-" });
+  const log = console.log;
+  const error = console.error;
+  const output: string[] = [];
+  const status: string[] = [];
+  try {
+    const source = join(directory, "book.txt");
+    const database = join(directory, "my library.db");
+    const otherDatabase = join(directory, "other.db");
+    Deno.writeTextFileSync(source, "今天出去");
+    console.log = (message: string) => output.push(message);
+    console.error = (message: string) => status.push(message);
+    await main(["--db", "my library.db", source, "今天 出去"], directory);
+    assert.equal(output.at(-1), "1 matching windows.");
+    assert.ok(status.includes(`Index: ${database}`));
+    assert.equal(Deno.statSync(database).isFile, true);
+    assert.throws(
+      () => Deno.statSync(join(directory, "lsearch.index")),
+      Deno.errors.NotFound,
+    );
+    output.length = 0;
+    await main(["--db", otherDatabase, "今天 出去"], directory);
+    assert.deepEqual(output, ["No matches."]);
+    output.length = 0;
+    await main(["今天 出去", "--db=my library.db"], directory);
+    assert.equal(output.at(-1), "1 matching windows.");
+    output.length = 0;
+    Deno.writeTextFileSync(source, "明天回来");
+    await main(["--db", database, "明天 回来"], directory);
+    assert.equal(output.at(-1), "1 matching windows.");
+    output.length = 0;
+    await main(["今天 出去"], directory);
+    assert.deepEqual(output, ["No matches."]);
+    await assert.rejects(
+      () => main(["--db", "", "今天"], directory),
+      /--db must contain/u,
+    );
+  } finally {
+    console.log = log;
+    console.error = error;
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
+
+Deno.test("status reports an empty database and preserves missing or invalid database files", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-status-test-" });
+  const log = console.log;
+  const output: string[] = [];
+  try {
+    const database = join(directory, "lsearch.index");
+    await assert.rejects(() => main([], directory));
+    assert.throws(() => Deno.statSync(database), Deno.errors.NotFound);
+    Deno.writeTextFileSync(database, "unrelated file");
+    await assert.rejects(() => main([], directory));
+    assert.equal(Deno.readTextFileSync(database), "unrelated file");
+    Deno.removeSync(database);
+    const index = await openIndex(undefined, database);
+    index.db.close();
+    console.log = (message: string) => output.push(message);
+    await main([], directory);
+    for (
+      const line of [
+        "Indexed files: 0",
+        "Unique contents: 0",
+        "Characters (unique contents): 0",
+        "Han characters (unique contents): 0",
+        "Semantic configurations: 0",
+        "Semantic passages: 0",
+      ]
+    ) {
+      assert.ok(output.includes(line), line);
+    }
+  } finally {
+    console.log = log;
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
+
 Deno.test("invalid UTF-8 preserves the old cache and foreign index files are retained", async () => {
   const directory = Deno.makeTempDirSync({ prefix: "lsearch-invalid-test-" });
   try {
     const source = join(directory, "book.txt");
     Deno.writeTextFileSync(source, "今天");
-    const first = await openIndex(source, directory);
+    const first = await openIndex(source, join(directory, "lsearch.index"));
     first.db.close();
     const oldIndex = Deno.readFileSync(first.path);
     Deno.writeFileSync(source, new Uint8Array([0xff]));
-    await assert.rejects(() => openIndex(source, directory));
+    await assert.rejects(() =>
+      openIndex(source, join(directory, "lsearch.index"))
+    );
     assert.deepEqual(Deno.readFileSync(first.path), oldIndex);
     Deno.writeTextFileSync(source, "今天");
     Deno.writeTextFileSync(first.path, "unrelated file");
-    await assert.rejects(() => openIndex(source, directory));
+    await assert.rejects(() =>
+      openIndex(source, join(directory, "lsearch.index"))
+    );
     assert.equal(Deno.readTextFileSync(first.path), "unrelated file");
   } finally {
     Deno.removeSync(directory, { recursive: true });
