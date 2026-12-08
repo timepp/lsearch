@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { openDatabase, openIndex } from "../lsearch.ts";
+import { lineStarts, location, openDatabase, openIndex } from "../lsearch.ts";
 import { MODEL } from "../ollama.ts";
 import { semanticSearch } from "../semantic.ts";
 import {
@@ -9,7 +9,13 @@ import {
   pageForOffset,
   type SearchOptions,
 } from "./api.ts";
-import { CLIENT_BOOK_LIMIT, prepareBook, slicePage } from "./reader.ts";
+import {
+  CLIENT_BOOK_LIMIT,
+  MAX_RENDER_CHARACTERS,
+  prepareBook,
+  sliceExcerpt,
+  slicePage,
+} from "./reader.ts";
 
 const keyword: SearchOptions = {
   query: "命中",
@@ -76,10 +82,12 @@ Deno.test("GUI reads cached books and keyword hits without refreshing files or w
     assert.equal(second.start, PAGE_SIZE);
     assert.equal(pageForOffset(match.start + 1), 2);
     assert.equal((await api.search(keyword)).total, 2);
+    assert.equal(api.getExcerpt(book.id, PAGE_SIZE - 1, 3).text, "😀命中");
     assert.deepEqual(Deno.readFileSync(data.database), before);
     assert.throws(() => api.getPage(book.id, 0), /positive/u);
     assert.throws(() => api.getPage(book.id, 4), /between/u);
     assert.throws(() => api.getPage(999999, 1), /missing/u);
+    assert.throws(() => api.getExcerpt(999999, 0, 100), /missing/u);
     assert.throws(() => pageForOffset(-1), /non-negative/u);
   } finally {
     Deno.removeSync(data.directory, { recursive: true });
@@ -99,6 +107,7 @@ Deno.test("GUI result pagination and empty books retain exact boundaries", async
     const empty = api.getLibrary().books.find((book) => book.characters === 0)!;
     assert.equal(empty.pages, 1);
     assert.equal(api.getPage(empty.id, 1).text, "");
+    assert.equal(api.getExcerpt(empty.id, 0, 100).text, "");
     assert.equal(
       (await api.search({ ...keyword, contentId: empty.id })).total,
       0,
@@ -115,6 +124,34 @@ Deno.test("GUI result pagination and empty books retain exact boundaries", async
     assert.throws(() => createAPI(missing));
     assert.equal(Deno.statSync(data.database).isFile, true);
     assert.throws(() => Deno.statSync(missing), Deno.errors.NotFound);
+  } finally {
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("GUI result summaries retain Unicode line locations and clipped context", async () => {
+  const body = "命中😀\r\n" + "文".repeat(170) + "命中\n尾😀命中";
+  const data = await fixture([body]);
+  try {
+    const api = createAPI(data.database);
+    const response = await api.search(keyword);
+    const characters = Array.from(body);
+    const starts = lineStarts(characters);
+    assert.equal(response.total, 3);
+    for (const match of response.results) {
+      assert.deepEqual(
+        { line: match.line, column: match.column },
+        location(starts, match.start),
+      );
+      assert.equal(
+        match.excerpt,
+        characters.slice(Math.max(0, match.start - 30), match.start + 150).join(
+          "",
+        ),
+      );
+    }
+    const last = await api.search({ ...keyword, offset: 2 });
+    assert.deepEqual(last.results, response.results.slice(2));
   } finally {
     Deno.removeSync(data.directory, { recursive: true });
   }
@@ -173,6 +210,16 @@ Deno.test("GUI whole-book and cached server pages agree and invalidate changed c
     const loaded = api.getBook(book.id);
     assert.equal(loaded.sha256, book.sha256);
     const prepared = prepareBook(loaded.text);
+    for (const start of [0, 2, 17, book.characters]) {
+      assert.deepEqual(api.getExcerpt(book.id, start, 17), {
+        ...sliceExcerpt(prepared, book.id, start, 17),
+        sha256: book.sha256,
+      });
+    }
+    assert.throws(
+      () => api.getExcerpt(book.id, 0, MAX_RENDER_CHARACTERS + 1),
+      /at most/u,
+    );
     const first = slicePage(prepared, book.id, 1, 17);
     for (let page = 1; page <= first.pages; page++) {
       assert.deepEqual(
@@ -188,6 +235,14 @@ Deno.test("GUI whole-book and cached server pages agree and invalidate changed c
       db.close();
     }
     assert.equal(api.getPage(book.id, 1, 17).text, "新😀正文。");
+    assert.deepEqual(api.getExcerpt(book.id, 1, 2), {
+      contentId: book.id,
+      start: 1,
+      end: 3,
+      text: "😀正",
+      headings: [],
+      sha256: "changed-content",
+    });
     assert.equal(api.getBook(book.id).sha256, "changed-content");
     assert.throws(() => api.getBook(999999), /missing/u);
   } finally {
@@ -213,6 +268,11 @@ Deno.test("GUI whole-book transfer is bounded by UTF-8 bytes at 10 MiB", async (
     assert.throws(() => api.getBook(book.id), /10 MiB/u);
     assert.equal(api.getPage(book.id, 2, 50).text, "中".repeat(50));
     assert.equal(api.getPage(book.id, 3, 50).text, "中".repeat(50));
+    const excerpt = api.getExcerpt(book.id, 37, 83);
+    assert.equal(excerpt.text, "中".repeat(83));
+    assert.equal(excerpt.start, 37);
+    assert.equal(excerpt.end, 120);
+    assert.equal(excerpt.sha256, "unicode-over-limit");
   } finally {
     db.close();
     Deno.removeSync(data.directory, { recursive: true });

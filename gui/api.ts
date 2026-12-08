@@ -3,8 +3,6 @@ import { Buffer } from "node:buffer";
 import {
   findOccurrences,
   type Index,
-  lineStarts,
-  location,
   nearbyMatches,
   openCachedIndex,
   openDatabase,
@@ -19,11 +17,41 @@ import {
   positiveInteger,
   prepareBook,
   type PreparedBook,
+  sliceExcerpt,
   slicePage,
 } from "./reader.ts";
 
 export { PAGE_SIZE, pageForOffset } from "./reader.ts";
 const RESULTS_PER_PAGE = 50;
+
+function searchLocations(body: string, offsets: number[]) {
+  const targets = [...new Set(offsets)].sort((a, b) => a - b);
+  const positions = new Map<
+    number,
+    { unit: number; line: number; column: number }
+  >();
+  let next = 0;
+  let offset = 0;
+  let unit = 0;
+  let line = 1;
+  let column = 1;
+  for (const character of body) {
+    if (targets[next] === offset) {
+      positions.set(targets[next++], { unit, line, column });
+    }
+    if (next === targets.length) break;
+    offset++;
+    unit += character.length;
+    if (character === "\n") {
+      line++;
+      column = 1;
+    } else column++;
+  }
+  for (; next < targets.length; next++) {
+    positions.set(targets[next], { unit, line, column });
+  }
+  return positions;
+}
 
 export interface SearchOptions {
   query: string;
@@ -81,6 +109,35 @@ export function createAPI(database: string) {
     }
   }
 
+  function preparedContent(contentId: number) {
+    positiveInteger(contentId, "Book ID");
+    const db = openDatabase(path, true);
+    try {
+      const row = db.prepare(`
+        SELECT sha256 FROM content
+        WHERE id = ? AND EXISTS (
+          SELECT 1 FROM source WHERE content_id = content.id
+        )
+      `).get(contentId);
+      if (!row || typeof row.sha256 !== "string") {
+        throw new Error(
+          "Book is missing from this database. Reload the library.",
+        );
+      }
+      if (cachedBook?.id !== contentId || cachedBook.sha256 !== row.sha256) {
+        const book = content(db, contentId);
+        cachedBook = {
+          id: contentId,
+          sha256: book.sha256,
+          prepared: prepareBook(book.text),
+        };
+      }
+      return cachedBook;
+    } finally {
+      db.close();
+    }
+  }
+
   return {
     getLibrary(pageSize = PAGE_SIZE) {
       positiveInteger(pageSize, "Page size");
@@ -120,37 +177,26 @@ export function createAPI(database: string) {
     },
 
     getPage(contentId: number, page: number, pageSize = PAGE_SIZE) {
-      positiveInteger(contentId, "Book ID");
       positiveInteger(page, "Page");
       positiveInteger(pageSize, "Page size");
-      const db = openDatabase(path, true);
-      try {
-        const row = db.prepare(`
-          SELECT sha256 FROM content
-          WHERE id = ? AND EXISTS (
-            SELECT 1 FROM source WHERE content_id = content.id
-          )
-        `).get(contentId);
-        if (!row || typeof row.sha256 !== "string") {
-          throw new Error(
-            "Book is missing from this database. Reload the library.",
-          );
-        }
-        if (cachedBook?.id !== contentId || cachedBook.sha256 !== row.sha256) {
-          const book = content(db, contentId);
-          cachedBook = {
-            id: contentId,
-            sha256: book.sha256,
-            prepared: prepareBook(book.text),
-          };
-        }
-        return slicePage(cachedBook.prepared, contentId, page, pageSize);
-      } finally {
-        db.close();
-      }
+      return slicePage(
+        preparedContent(contentId).prepared,
+        contentId,
+        page,
+        pageSize,
+      );
+    },
+
+    getExcerpt(contentId: number, start: number, length: number) {
+      const book = preparedContent(contentId);
+      return {
+        ...sliceExcerpt(book.prepared, contentId, start, length),
+        sha256: book.sha256,
+      };
     },
 
     async search(options: SearchOptions) {
+      const started = performance.now();
       if (!options.query.trim()) throw new Error("请输入搜索内容。");
       if (!["keyword", "semantic"].includes(options.mode)) {
         throw new Error("Unknown search mode.");
@@ -164,6 +210,7 @@ export function createAPI(database: string) {
       const pageSize = options.pageSize ?? PAGE_SIZE;
       positiveInteger(pageSize, "Page size");
       const index = openCachedIndex(path);
+      const opened = performance.now();
       try {
         if (options.contentId !== undefined) {
           index.sources = index.sources.filter((s) =>
@@ -199,19 +246,30 @@ export function createAPI(database: string) {
             );
           }
         }
-        const characters = new Map<number, string[]>();
-        const starts = new Map<number, number[]>();
-        const results = matches.slice(
+        const searched = performance.now();
+        const pageMatches = matches.slice(
           options.offset,
           options.offset + RESULTS_PER_PAGE,
-        ).map((match): SearchResult => {
-          const { source } = match;
-          let text = characters.get(source.id);
-          if (!text) {
-            text = Array.from(source.body);
-            characters.set(source.id, text);
-            starts.set(source.id, lineStarts(text));
+        );
+        const positions = new Map<number, ReturnType<typeof searchLocations>>();
+        for (const { source } of pageMatches) {
+          if (!positions.has(source.id)) {
+            positions.set(
+              source.id,
+              searchLocations(
+                source.body,
+                pageMatches.filter((match) => match.source.id === source.id)
+                  .flatMap((
+                    { start },
+                  ) => [Math.max(0, start - 30), start, start + 150]),
+              ),
+            );
           }
+        }
+        const results = pageMatches.map((match): SearchResult => {
+          const { source } = match;
+          const points = positions.get(source.id)!;
+          const { line, column } = points.get(match.start)!;
           return {
             contentId: source.id,
             title: basename(source.path),
@@ -219,11 +277,12 @@ export function createAPI(database: string) {
             start: match.start,
             end: match.end,
             page: pageForOffset(match.start, pageSize),
-            ...location(starts.get(source.id)!, match.start),
-            excerpt: text.slice(
-              Math.max(0, match.start - 30),
-              Math.min(text.length, match.start + 150),
-            ).join(""),
+            line,
+            column,
+            excerpt: source.body.slice(
+              points.get(Math.max(0, match.start - 30))!.unit,
+              points.get(match.start + 150)!.unit,
+            ),
             ranges: (match.occurrences ?? [match]).map(({ start, end }) => ({
               start,
               end,
@@ -236,6 +295,11 @@ export function createAPI(database: string) {
           total: matches.length,
           offset: options.offset,
           limit: RESULTS_PER_PAGE,
+          timings: {
+            indexMs: opened - started,
+            searchMs: searched - opened,
+            summaryMs: performance.now() - searched,
+          },
         };
       } finally {
         index.db.close();
@@ -248,3 +312,4 @@ export type BackendAPI = ReturnType<typeof createAPI>;
 export type Library = ReturnType<BackendAPI["getLibrary"]>;
 export type Book = Library["books"][number];
 export type BookPage = ReturnType<BackendAPI["getPage"]>;
+export type BookExcerpt = ReturnType<BackendAPI["getExcerpt"]>;

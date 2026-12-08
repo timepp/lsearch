@@ -1,11 +1,87 @@
 import assert from "node:assert/strict";
 import {
+  findBoundary,
+  MAX_RENDER_CHARACTERS,
+  offsetForProgress,
   pageForOffset,
   prepareBook,
+  searchStart,
+  sliceExcerpt,
   slicePage,
   viewportPageSize,
 } from "./reader.ts";
 
+Deno.test("viewport boundaries handle uneven lines and exact fitting edges", () => {
+  const bottoms = [19, 19, 57, 57, 95, 133, 133];
+  for (const [height, expected] of [[18, 0], [19, 2], [57, 4], [133, 7]]) {
+    assert.equal(
+      findBoundary(bottoms.length, (offset) => bottoms[offset] > height),
+      expected,
+    );
+  }
+  assert.equal(
+    findBoundary(0, () => {
+      throw new Error("Empty books should not require geometry queries.");
+    }),
+    0,
+  );
+  let queries = 0;
+  assert.equal(
+    findBoundary(32_768, (offset) => {
+      queries++;
+      return offset >= 1234;
+    }),
+    1234,
+  );
+  assert.ok(
+    queries <= 16,
+    `Expected logarithmic lookup, got ${queries} queries.`,
+  );
+  const tops = [0, 0, 38, 38, 76, 114, 114];
+  assert.equal(findBoundary(tops.length, (offset) => tops[offset] >= 60), 4);
+  assert.throws(() => findBoundary(-1, () => true), /Character count/u);
+});
+
+Deno.test("demand excerpts preserve arbitrary Unicode anchors and bounded rendering", () => {
+  const text = "\uFEFF书😀名\r\n第一章 起始\r\n正文e\u0301\u0000尾";
+  const characters = Array.from(text);
+  const book = prepareBook(text);
+  for (let start = 0; start <= characters.length; start++) {
+    const excerpt = sliceExcerpt(book, 12, start, 5);
+    assert.equal(excerpt.text, characters.slice(start, start + 5).join(""));
+    assert.equal(excerpt.end, Math.min(start + 5, characters.length));
+    assert.ok(
+      excerpt.headings.every((range) =>
+        range.start >= start && range.end <= excerpt.end
+      ),
+    );
+  }
+  const large = prepareBook("😀".repeat(MAX_RENDER_CHARACTERS + 20));
+  assert.equal(
+    Array.from(sliceExcerpt(large, 1, 10, MAX_RENDER_CHARACTERS).text).length,
+    MAX_RENDER_CHARACTERS,
+  );
+  assert.throws(() => sliceExcerpt(book, 1, -1, 5), /offset/u);
+  assert.throws(
+    () => sliceExcerpt(book, 1, characters.length + 1, 5),
+    /offset/u,
+  );
+  assert.throws(() => sliceExcerpt(book, 1, 0, 0), /length/u);
+  assert.throws(
+    () => sliceExcerpt(large, 1, 0, MAX_RENDER_CHARACTERS + 1),
+    /at most/u,
+  );
+  assert.equal(sliceExcerpt(prepareBook(""), 1, 0, 5).text, "");
+  assert.equal(searchStart(3), 0);
+  assert.equal(searchStart(23), 3);
+  assert.equal(offsetForProgress(0, characters.length), 0);
+  assert.equal(offsetForProgress(100, characters.length), characters.length);
+  assert.equal(offsetForProgress(12.5, 800), 100);
+  assert.equal(offsetForProgress(50, 0), 0);
+  for (const percent of [-1, 101, NaN, Infinity]) {
+    assert.throws(() => offsetForProgress(percent, 800), /0 到 100/u);
+  }
+});
 Deno.test("reader page capacity uses all available font cells", () => {
   assert.equal(viewportPageSize(400, 380, 20, 38), 200);
   assert.equal(viewportPageSize(399, 380, 20, 38), 190);

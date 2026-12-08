@@ -2,6 +2,7 @@ import type { TextRange } from "../lsearch.ts";
 
 export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
+export const MAX_RENDER_CHARACTERS = 32_768;
 
 export function positiveInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -15,6 +16,34 @@ export function pageForOffset(offset: number, pageSize = PAGE_SIZE): number {
   }
   positiveInteger(pageSize, "Page size");
   return Math.floor(offset / pageSize) + 1;
+}
+
+export function findBoundary(
+  characters: number,
+  after: (offset: number) => boolean,
+): number {
+  if (!Number.isSafeInteger(characters) || characters < 0) {
+    throw new Error("Character count must be a non-negative safe integer.");
+  }
+  let low = 0;
+  let high = characters;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (after(middle)) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
+export function offsetForProgress(percent: number, characters: number): number {
+  if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+    throw new Error("阅读进度必须在 0 到 100 之间。");
+  }
+  return Math.floor(characters * percent / 100);
+}
+
+export function searchStart(offset: number): number {
+  return Math.max(0, offset - 20);
 }
 
 export function viewportPageSize(
@@ -70,6 +99,35 @@ export function prepareBook(text: string) {
 }
 
 export type PreparedBook = ReturnType<typeof prepareBook>;
+
+export function sliceExcerpt(
+  book: PreparedBook,
+  contentId: number,
+  start: number,
+  length: number,
+) {
+  const characters = book.offsets.length - 1;
+  if (!Number.isSafeInteger(start) || start < 0 || start > characters) {
+    throw new Error("Character offset is outside the book.");
+  }
+  positiveInteger(length, "Excerpt length");
+  if (length > MAX_RENDER_CHARACTERS) {
+    throw new Error(`Excerpt length must be at most ${MAX_RENDER_CHARACTERS}.`);
+  }
+  const end = Math.min(characters, start + length);
+  return {
+    contentId,
+    start,
+    end,
+    text: book.text.slice(book.offsets[start], book.offsets[end]),
+    headings: book.headings.filter((range) =>
+      range.start < end && range.end > start
+    ).map((range) => ({
+      start: Math.max(start, range.start),
+      end: Math.min(end, range.end),
+    })),
+  };
+}
 
 export function slicePage(
   book: PreparedBook,

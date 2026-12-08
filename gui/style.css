@@ -16,13 +16,11 @@ body {
 }
 button,
 input,
-textarea,
 select {
   font: inherit;
 }
 button,
 input,
-textarea,
 select {
   border: 1px solid #d5dad3;
   border-radius: 6px;
@@ -42,16 +40,11 @@ button:disabled {
   cursor: default;
 }
 input,
-textarea,
 select {
   padding: 9px 10px;
   background: #fffefa;
   color: inherit;
   min-width: 0;
-}
-textarea {
-  resize: vertical;
-  max-height: 180px;
 }
 :focus-visible {
   outline: 2px solid #558774;
@@ -71,21 +64,15 @@ textarea {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 25px 24px 0;
-}
-.eyebrow {
-  font-size: 10px;
-  letter-spacing: .2em;
-  color: #7d8f81;
-  font-weight: 650;
+  padding: 12px 16px 0;
 }
 h1 {
-  margin: 5px 0 0;
-  font-size: 28px;
+  margin: 0;
+  font-size: 22px;
   letter-spacing: -.05em;
 }
 h1 span {
-  font-size: 17px;
+  font-size: 14px;
   font-weight: 400;
   margin-left: 8px;
   letter-spacing: .1em;
@@ -95,7 +82,7 @@ h1 span {
   font-size: 12px;
 }
 .database {
-  margin: 12px 24px 20px;
+  margin: 6px 16px 8px;
   color: #7b837a;
   font-size: 11px;
   overflow: hidden;
@@ -105,16 +92,31 @@ h1 span {
 .search-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 0 24px 22px;
+  gap: 6px;
+  padding: 0 16px 10px;
 }
-.search-form > label {
+.search-form input,
+.search-form select,
+.search-form button {
   font-size: 12px;
-  font-weight: 650;
+  padding: 6px 8px;
+}
+.query-row {
+  display: flex;
+  gap: 6px;
+}
+.query-row > input {
+  flex: 1;
+  width: 0;
+}
+.search-form > .hint {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .form-row {
   display: flex;
-  gap: 8px;
+  gap: 6px;
 }
 .form-row > select {
   flex: 1;
@@ -125,11 +127,11 @@ h1 span {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-size: 12px;
 }
 .form-row input {
-  width: 78px;
+  width: 64px;
 }
 .hint {
   color: #7a847c;
@@ -258,22 +260,26 @@ h1 span {
 .reading-area {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  scroll-behavior: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 20px 32px 24px;
 }
 .page-text {
-  max-width: 880px;
-  padding: 20px 32px 24px;
-  margin: auto;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 816px;
+  overflow: hidden;
+  margin: 0 auto;
   font-family: QingYuan, "Noto Serif SC", "Source Han Serif SC", SimSun, serif;
   font-synthesis: weight;
   font-size: 19px;
   line-height: 2;
-  white-space: pre-wrap;
+  white-space: break-spaces;
   overflow-wrap: anywhere;
   color: #354139;
-  text-shadow: 0 .5px 1px #35413924;
+  text-shadow: 1px 1px 1px #c0c0c0;
 }
 .page-text strong {
   font-weight: 700;
@@ -315,16 +321,28 @@ mark {
   font-size: 12px;
   padding: 6px 9px;
 }
-.page-form {
+.progress-control {
   display: flex;
+  flex: 1;
+  min-width: 160px;
   gap: 8px;
   align-items: center;
   font-size: 12px;
 }
-.page-form input {
-  width: 75px;
-  text-align: center;
-  padding: 6px;
+.progress-control input {
+  flex: 1;
+  width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: #315d4e;
+  cursor: pointer;
+}
+.progress-control output {
+  min-width: 46px;
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 .reader-footer > .hint {
   font-size: 10px;
@@ -333,14 +351,10 @@ mark {
   body {
     grid-template-columns: 320px minmax(0, 1fr);
   }
-  .brand {
-    padding-inline: 18px;
-  }
-  .search-form {
-    padding-inline: 18px;
+  .reading-area {
+    padding: 18px 24px;
   }
   .page-text {
-    padding: 18px 24px;
     font-size: 17px;
   }
   .reader-footer {

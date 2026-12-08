@@ -1,21 +1,20 @@
 import { createClient } from "@timepp/dui/client";
+import { ViewportReader } from "./viewport.ts";
 import type {
   BackendAPI,
   Book,
-  BookPage,
+  BookExcerpt,
   Library,
   SearchOptions,
   SearchResult,
 } from "./api.ts";
 import {
   CLIENT_BOOK_LIMIT,
-  PAGE_SIZE,
-  pageForOffset,
-  positiveInteger,
+  offsetForProgress,
   prepareBook,
   type PreparedBook,
-  slicePage,
-  viewportPageSize,
+  searchStart,
+  sliceExcerpt,
 } from "./reader.ts";
 
 const api = createClient<BackendAPI>();
@@ -23,13 +22,15 @@ const api = createClient<BackendAPI>();
 document.body.innerHTML = `
   <aside class="sidebar">
     <header class="brand">
-      <div><span class="eyebrow">LOCAL LIBRARY</span><h1>lsearch <span>书库</span></h1></div>
+      <h1>lsearch <span>书库</span></h1>
       <button id="refresh" class="quiet" title="重新读取数据库缓存">刷新</button>
     </header>
     <p id="database" class="database">正在打开书库…</p>
     <form id="search-form" class="search-form">
-      <label for="query">搜索书中内容</label>
-      <textarea id="query" rows="2" required placeholder="关键词，或描述你想寻找的情节"></textarea>
+      <div class="query-row">
+        <input id="query" type="search" aria-label="搜索书中内容" required placeholder="关键词，或描述想寻找的情节">
+        <button id="search-button" class="primary" type="submit">搜索</button>
+      </div>
       <div class="form-row">
         <select id="mode" aria-label="搜索方式">
           <option value="keyword">关键词搜索</option>
@@ -41,8 +42,7 @@ document.body.innerHTML = `
         <label>窗口 <input id="window" type="number" min="1" step="1" value="1" required disabled></label>
         <label>Top K <input id="top-k" type="number" min="1" step="1" value="20" required disabled></label>
       </div>
-      <p id="search-hint" class="hint">空格表示 AND，组内 | 表示 OR；沿用 CLI 的邻近匹配规则。</p>
-      <button id="search-button" class="primary" type="submit">搜索</button>
+      <p id="search-hint" class="hint" title="空格表示 AND，组内 | 表示 OR；沿用 CLI 的邻近匹配规则。">空格 AND · | OR · 邻近匹配</p>
     </form>
     <div class="tabs" role="tablist" aria-label="书库导航">
       <button id="books-tab" role="tab" aria-selected="true" aria-controls="books-panel">书籍</button>
@@ -71,20 +71,13 @@ document.body.innerHTML = `
     </div>
     <footer class="reader-footer">
       <button id="previous" disabled>← 上一页</button>
-      <form id="page-form" class="page-form">
-        <label for="page-number">第</label>
-        <input id="page-number" type="number" min="1" step="1" value="1" required disabled>
-        <span id="page-total">/ — 页</span>
-        <button id="page-go" type="submit" disabled>跳转</button>
-      </form>
+      <div class="progress-control">
+        <label for="progress">进度</label>
+        <input id="progress" type="range" min="0" max="100" step="0.1" value="0" disabled>
+        <output id="progress-value" for="progress">0.0%</output>
+      </div>
       <button id="next" disabled>下一页 →</button>
-      <form id="page-size-form" class="page-form">
-        <label for="page-size">每页字数</label>
-        <input id="page-size" type="number" min="1" step="1" value="2000" required>
-        <button type="submit">应用</button>
-        <button id="auto-page-size" type="button" disabled>自动</button>
-      </form>
-      <p id="page-info" class="hint">按阅读区域调整每页字数，搜索位置直接映射到页码。</p>
+      <p id="page-info" class="hint">按需显示当前文字 · 按全文字符比例跳转</p>
     </footer>
   </main>
 `;
@@ -98,29 +91,28 @@ function element<T extends HTMLElement>(id: string, type: new () => T): T {
 const books = element("books", HTMLDivElement);
 const results = element("results", HTMLDivElement);
 const notice = element("notice", HTMLDivElement);
-const query = element("query", HTMLTextAreaElement);
+const query = element("query", HTMLInputElement);
 const mode = element("mode", HTMLSelectElement);
 const scope = element("scope", HTMLSelectElement);
 const bookFilter = element("book-filter", HTMLInputElement);
 const searchButton = element("search-button", HTMLButtonElement);
 const previous = element("previous", HTMLButtonElement);
 const next = element("next", HTMLButtonElement);
-const pageNumber = element("page-number", HTMLInputElement);
+const progress = element("progress", HTMLInputElement);
+const progressValue = element("progress-value", HTMLOutputElement);
 const resultsPrev = element("results-prev", HTMLButtonElement);
 const resultsNext = element("results-next", HTMLButtonElement);
-const readingArea = element("reading-area", HTMLDivElement);
 const article = element("page-text", HTMLElement);
-const pageSizeInput = element("page-size", HTMLInputElement);
-const autoPageSize = element("auto-page-size", HTMLButtonElement);
+const reader = new ViewportReader(article);
 let library: Library | undefined;
 let readingBook: Book | undefined;
-let currentPage: BookPage | undefined;
+let currentPage: Pick<BookExcerpt, "start" | "end"> | undefined;
+let previousStarts: number[] = [];
 let selectedMatch: SearchResult | undefined;
 let lastSearch: { options: SearchOptions; limit: number } | undefined;
 let navigationRequest = 0;
-let pageSize = PAGE_SIZE;
+let progressTimer: ReturnType<typeof setTimeout>;
 let searchResults: SearchResult[] = [];
-let manualPageSize: number | undefined;
 let cachedBook:
   | { id: number; sha256: string; prepared: PreparedBook }
   | undefined;
@@ -180,14 +172,14 @@ function renderBooks(): void {
   for (const book of visible) {
     const button = item(
       book.title,
-      `${book.characters.toLocaleString()} 字符 · ${
-        Math.max(1, Math.ceil(book.characters / pageSize))
-      } 页${book.aliases.length ? ` · ${book.aliases.length + 1} 个路径` : ""}`,
+      `${book.characters.toLocaleString()} 字符${
+        book.aliases.length ? ` · ${book.aliases.length + 1} 个路径` : ""
+      }`,
       book.path,
     );
     button.title = [book.path, ...book.aliases].join("\n");
     button.classList.toggle("selected", readingBook?.id === book.id);
-    button.addEventListener("click", () => void run(() => openBook(book, 1)));
+    button.addEventListener("click", () => void run(() => openBook(book, 0)));
     books.append(button);
   }
   if (!visible.length) {
@@ -197,83 +189,41 @@ function renderBooks(): void {
   }
 }
 
-function renderPage(): void {
+function renderPageControls(): void {
   if (!currentPage || !readingBook) return;
   const page = currentPage;
-  element("reader", HTMLElement).setAttribute(
-    "aria-label",
-    `${readingBook.title} 阅读区`,
-  );
-  article.setAttribute("aria-label", `${readingBook.title} 正文`);
-  article.replaceChildren();
-  const characters = Array.from(page.text);
-  const ranges = selectedMatch?.contentId === readingBook.id
-    ? selectedMatch.ranges.map((range) => ({
-      start: Math.max(page.start, range.start),
-      end: Math.min(page.end, range.end),
-    })).filter((range) => range.start < range.end)
-      .sort((a, b) => a.start - b.start)
-    : [];
-  const merged: { start: number; end: number }[] = [];
-  for (const range of ranges) {
-    const previous = merged.at(-1);
-    if (previous && range.start <= previous.end) {
-      previous.end = Math.max(previous.end, range.end);
-    } else merged.push({ ...range });
-  }
-  let cursor = page.start;
-  const text = (start: number, end: number) =>
-    characters.slice(start - page.start, end - page.start).join("");
-  function appendText(parent: HTMLElement, start: number, end: number): void {
-    let cursor = start;
-    for (const heading of page.headings) {
-      const left = Math.max(start, heading.start);
-      const right = Math.min(end, heading.end);
-      if (left >= right) continue;
-      parent.append(document.createTextNode(text(cursor, left)));
-      const strong = document.createElement("strong");
-      strong.textContent = text(left, right);
-      parent.append(strong);
-      cursor = right;
-    }
-    parent.append(document.createTextNode(text(cursor, end)));
-  }
-  for (const range of merged) {
-    appendText(article, cursor, range.start);
-    const mark = document.createElement("mark");
-    appendText(mark, range.start, range.end);
-    article.append(mark);
-    cursor = range.end;
-  }
-  appendText(article, cursor, page.end);
-  if (!page.text.length) article.textContent = "这本书的缓存内容为空。";
-  pageNumber.disabled = false;
-  pageNumber.value = String(page.page);
-  pageNumber.max = String(page.pages);
-  element("page-go", HTMLButtonElement).disabled = false;
-  element("page-total", HTMLSpanElement).textContent = `/ ${page.pages} 页`;
-  previous.disabled = page.page === 1;
-  next.disabled = page.page === page.pages;
-  element("page-info", HTMLParagraphElement).textContent = `${
-    page.end ? page.start + 1 : 0
-  }–${page.end} / ${readingBook.characters} 字`;
-  readingArea.scrollTop = 0;
-  article.querySelector("mark")?.scrollIntoView({ block: "center" });
+  progress.disabled = false;
+  progress.value =
+    (readingBook.characters
+      ? page.end === readingBook.characters
+        ? 100
+        : page.start / readingBook.characters * 100
+      : 0).toFixed(1);
+  progressValue.value = `${progress.value}%`;
+  progress.setAttribute("aria-valuetext", progressValue.value);
+  previous.disabled = page.start === 0;
+  next.disabled = page.end === readingBook.characters;
+  element("page-info", HTMLParagraphElement).textContent =
+    `共 ${readingBook.characters.toLocaleString()} 字 · 按需阅读`;
 }
 
-async function openBook(
+async function navigate(
   book: Book,
-  page: number,
+  offset: number,
   match?: SearchResult,
-  anchor = (page - 1) * pageSize,
-): Promise<void> {
+  backwards = false,
+): Promise<boolean> {
+  clearTimeout(progressTimer);
   const request = ++navigationRequest;
-  const size = pageSize;
-  let response: BookPage;
+  const capacity = reader.capacity();
+  backwards = backwards || (offset === book.characters && offset > 0);
+  const start = backwards ? Math.max(0, offset - capacity) : offset;
+  const length = backwards ? Math.max(1, offset - start) : capacity;
+  let response: BookExcerpt;
   if (book.bytes <= CLIENT_BOOK_LIMIT) {
     if (cachedBook?.id !== book.id || cachedBook.sha256 !== book.sha256) {
       const loaded = await api.getBook(book.id);
-      if (request !== navigationRequest) return;
+      if (request !== navigationRequest) return false;
       if (loaded.sha256 !== book.sha256) {
         throw new Error("书籍内容已更新，请刷新书库后重新打开。");
       }
@@ -283,84 +233,82 @@ async function openBook(
         prepared: prepareBook(loaded.text),
       };
     }
-    response = slicePage(cachedBook.prepared, book.id, page, size);
+    response = {
+      ...sliceExcerpt(cachedBook.prepared, book.id, start, length),
+      sha256: cachedBook.sha256,
+    };
   } else {
     cachedBook = undefined;
-    response = await api.getPage(book.id, page, size);
+    response = await api.getExcerpt(book.id, start, length);
   }
-  if (request !== navigationRequest) return;
-  if (size !== pageSize) {
-    return await openBook(book, pageForOffset(anchor, pageSize), match, anchor);
+  if (request !== navigationRequest) return false;
+  if (response.sha256 !== book.sha256) {
+    throw new Error("书籍内容已更新，请刷新书库后重新打开。");
   }
   const changedBook = readingBook?.id !== book.id;
+  currentPage = reader.show(response, match?.ranges ?? [], backwards);
   readingBook = book;
-  currentPage = response;
   selectedMatch = match;
-  if (changedBook) renderBooks();
-  renderPage();
-}
-
-async function changePage(page: number): Promise<void> {
-  if (readingBook) await openBook(readingBook, page, selectedMatch);
-}
-
-function measurePageSize(): number {
-  const style = getComputedStyle(article);
-  const context = document.createElement("canvas").getContext("2d");
-  if (!context) throw new Error("Unable to measure the reading font.");
-  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  const sample = "天地玄黄宇宙洪荒日月盈昃辰宿列张";
-  const characterWidth = context.measureText(sample).width / sample.length;
-  return viewportPageSize(
-    Math.max(
-      0,
-      article.clientWidth - parseFloat(style.paddingLeft) -
-        parseFloat(style.paddingRight),
-    ),
-    Math.max(
-      0,
-      readingArea.clientHeight - parseFloat(style.paddingTop) -
-        parseFloat(style.paddingBottom),
-    ),
-    characterWidth,
-    parseFloat(style.lineHeight),
+  element("reader", HTMLElement).setAttribute(
+    "aria-label",
+    `${book.title} 阅读区`,
   );
+  article.setAttribute("aria-label", `${book.title} 正文`);
+  renderPageControls();
+  if (changedBook) renderBooks();
+  return true;
+}
+
+async function openBook(
+  book: Book,
+  offset: number,
+  match?: SearchResult,
+): Promise<void> {
+  if (await navigate(book, offset, match)) previousStarts = [];
+}
+
+async function changePage(backwards: boolean): Promise<void> {
+  const page = currentPage;
+  const book = readingBook;
+  if (!page || !book) return;
+  if (backwards) {
+    const previous = previousStarts.at(-1);
+    if (
+      await navigate(
+        book,
+        previous ?? page.start,
+        selectedMatch,
+        previous === undefined,
+      )
+    ) {
+      previousStarts.pop();
+    }
+  } else if (await navigate(book, page.end, selectedMatch)) {
+    previousStarts.push(page.start);
+  }
 }
 
 async function resizePages(): Promise<void> {
-  const size = manualPageSize ?? measurePageSize();
-  pageSizeInput.value = String(size);
-  autoPageSize.disabled = manualPageSize === undefined;
-  if (size === pageSize) return;
-  const page = currentPage;
-  const anchor = page && selectedMatch &&
-      selectedMatch.start >= page.start && selectedMatch.start < page.end
-    ? selectedMatch.start
-    : page?.start ?? 0;
-  pageSize = size;
-  renderBooks();
-  renderResults();
-  if (readingBook) {
-    await openBook(
-      readingBook,
-      pageForOffset(anchor, size),
-      selectedMatch,
-      anchor,
-    );
+  if (readingBook && currentPage) {
+    if (await navigate(readingBook, currentPage.start, selectedMatch)) {
+      previousStarts = [];
+    }
   }
 }
 
 function renderResults(): void {
-  results.replaceChildren();
+  const fragment = document.createDocumentFragment();
   for (const match of searchResults) {
+    const book = library?.books.find((book) => book.id === match.contentId);
+    const progressLabel = book?.characters
+      ? `${(match.start / book.characters * 100).toFixed(1)}% · `
+      : "";
     const score = match.score === undefined
       ? ""
       : ` · 相似度 ${match.score.toFixed(4)}`;
     const button = item(
       match.title,
-      `第 ${
-        pageForOffset(match.start, pageSize)
-      } 页 · ${match.line}:${match.column}${score}`,
+      `${progressLabel}${match.line}:${match.column}${score}`,
       match.excerpt,
     );
     button.title = match.path;
@@ -370,34 +318,52 @@ function renderResults(): void {
         if (!book) throw new Error("书籍已变化，请刷新书库后重新搜索。");
         await openBook(
           book,
-          pageForOffset(match.start, pageSize),
+          searchStart(match.start),
           match,
-          match.start,
         );
       }));
-    results.append(button);
+    fragment.append(button);
   }
+  results.replaceChildren(fragment);
   if (lastSearch && !searchResults.length) {
     results.textContent = "没有找到匹配内容。";
   }
 }
 
 async function search(options: SearchOptions): Promise<void> {
+  const started = performance.now();
   searchButton.disabled = true;
   resultsPrev.disabled = true;
   resultsNext.disabled = true;
   searchButton.textContent = "搜索中…";
   tab("results");
   try {
-    const response = await api.search({ ...options, pageSize });
+    const response = await api.search(options);
+    const received = performance.now();
     lastSearch = { options: { ...options }, limit: response.limit };
     searchResults = response.results;
     renderResults();
     const first = response.total ? response.offset + 1 : 0;
-    element("result-count", HTMLParagraphElement).textContent =
-      `共 ${response.total} 处匹配 · 显示 ${first}–${
-        response.offset + response.results.length
-      }`;
+    const count = element("result-count", HTMLParagraphElement);
+    count.textContent = `共 ${response.total} 处匹配 · 显示 ${first}–${
+      response.offset + response.results.length
+    } · ${((performance.now() - started) / 1000).toFixed(2)} 秒`;
+    const { indexMs, searchMs, summaryMs } = response.timings;
+    const transportMs = Math.max(
+      0,
+      received - started - indexMs - searchMs - summaryMs,
+    );
+    const renderMs = performance.now() - received;
+    count.title = `开库 ${indexMs.toFixed(0)} ms · 检索 ${
+      searchMs.toFixed(0)
+    } ms · 摘要 ${summaryMs.toFixed(0)} ms · 通信及调度 ${
+      transportMs.toFixed(0)
+    } ms · 结果 DOM 构建 ${renderMs.toFixed(0)} ms`;
+    console.info("搜索耗时（毫秒）", {
+      ...response.timings,
+      transportMs,
+      renderMs,
+    });
     resultsPrev.disabled = options.offset === 0;
     resultsNext.disabled = response.offset + response.limit >= response.total;
   } catch (error) {
@@ -406,6 +372,7 @@ async function search(options: SearchOptions): Promise<void> {
     results.replaceChildren();
     element("result-count", HTMLParagraphElement).textContent =
       "搜索失败，请查看下方提示。";
+    element("result-count", HTMLParagraphElement).title = "";
     throw error;
   } finally {
     searchButton.disabled = false;
@@ -414,8 +381,13 @@ async function search(options: SearchOptions): Promise<void> {
 }
 
 async function loadLibrary(): Promise<void> {
-  library = await api.getLibrary(pageSize);
-  cachedBook = undefined;
+  library = await api.getLibrary();
+  if (
+    cachedBook &&
+    !library.books.some((book) =>
+      book.id === cachedBook?.id && book.sha256 === cachedBook.sha256
+    )
+  ) cachedBook = undefined;
   const database = element("database", HTMLParagraphElement);
   database.textContent = library.path;
   database.title = library.path;
@@ -434,17 +406,24 @@ async function loadLibrary(): Promise<void> {
   resultsNext.disabled = true;
   element("result-count", HTMLParagraphElement).textContent =
     "输入内容，开始搜索。";
+  element("result-count", HTMLParagraphElement).title = "";
   if (
-    readingBook && !library.books.some((book) => book.id === readingBook?.id)
+    readingBook &&
+    !library.books.some((book) =>
+      book.id === readingBook?.id && book.sha256 === readingBook.sha256
+    )
   ) {
     navigationRequest++;
     readingBook = undefined;
     currentPage = undefined;
     selectedMatch = undefined;
+    previousStarts = [];
     article.textContent = "书库内容已更新，请重新选择书籍。";
-    previous.disabled = next.disabled = pageNumber.disabled = true;
-    element("page-go", HTMLButtonElement).disabled = true;
-    element("page-total", HTMLSpanElement).textContent = "/ — 页";
+    previous.disabled = next.disabled = progress.disabled = true;
+    progress.value = "0";
+    progressValue.value = "0.0%";
+    progress.setAttribute("aria-valuetext", progressValue.value);
+    element("page-info", HTMLParagraphElement).textContent = "请选择书籍";
   }
   renderBooks();
   notice.textContent =
@@ -460,7 +439,11 @@ mode.onchange = () => {
   element("semantic-options", HTMLDivElement).hidden = !semantic;
   element("window", HTMLInputElement).disabled = !semantic;
   element("top-k", HTMLInputElement).disabled = !semantic;
-  element("search-hint", HTMLParagraphElement).textContent = semantic
+  const hint = element("search-hint", HTMLParagraphElement);
+  hint.textContent = semantic
+    ? "已有向量 · 本机 Ollama 查询"
+    : "空格 AND · | OR · 邻近匹配";
+  hint.title = semantic
     ? "使用当前模型与所选窗口的已有向量；缺失缓存时请先通过 CLI 建立索引。"
     : "空格表示 AND，组内 | 表示 OR；沿用 CLI 的邻近匹配规则。";
 };
@@ -500,30 +483,32 @@ resultsNext.onclick = () => {
   }
 };
 previous.onclick = () => {
-  const page = currentPage;
-  if (page) void run(() => changePage(page.page - 1));
+  void run(() => changePage(true));
 };
 next.onclick = () => {
-  const page = currentPage;
-  if (page) void run(() => changePage(page.page + 1));
+  void run(() => changePage(false));
 };
-element("page-form", HTMLFormElement).onsubmit = (event) => {
-  event.preventDefault();
-  void run(() => changePage(Number(pageNumber.value)));
-};
-element("page-size-form", HTMLFormElement).onsubmit = (event) => {
-  event.preventDefault();
+function seekProgress(): void {
+  clearTimeout(progressTimer);
+  const percent = progress.valueAsNumber;
   void run(async () => {
-    const size = Number(pageSizeInput.value);
-    positiveInteger(size, "每页字数");
-    manualPageSize = size;
-    await resizePages();
+    if (readingBook) {
+      await openBook(
+        readingBook,
+        offsetForProgress(percent, readingBook.characters),
+        selectedMatch,
+      );
+    }
   });
+}
+progress.oninput = () => {
+  ++navigationRequest;
+  progressValue.value = `${progress.value}%`;
+  progress.setAttribute("aria-valuetext", progressValue.value);
+  clearTimeout(progressTimer);
+  progressTimer = setTimeout(seekProgress, 80);
 };
-autoPageSize.onclick = () => {
-  manualPageSize = undefined;
-  void run(resizePages);
-};
+progress.onchange = seekProgress;
 document.addEventListener("keydown", (event) => {
   if (
     event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
@@ -545,8 +530,6 @@ document.addEventListener("keydown", (event) => {
 
 await run(async () => {
   await document.fonts.ready;
-  pageSize = measurePageSize();
-  pageSizeInput.value = String(pageSize);
   await loadLibrary();
 });
 let resizeTimer: ReturnType<typeof setTimeout>;
@@ -554,5 +537,5 @@ function scheduleResize(): void {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => void run(resizePages), 120);
 }
-new ResizeObserver(scheduleResize).observe(readingArea);
+new ResizeObserver(scheduleResize).observe(article);
 document.fonts.addEventListener("loadingdone", scheduleResize);
