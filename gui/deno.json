@@ -1,0 +1,13 @@
+{
+  "lock": false,
+  "imports": {
+    "@timepp/dui": "jsr:@timepp/dui@0.4.6",
+    "@timepp/dui/client": "jsr:@timepp/dui@0.4.6/client"
+  },
+  "compilerOptions": {
+    "lib": ["deno.ns", "dom", "dom.iterable", "esnext"]
+  },
+  "tasks": {
+    "check": "deno check main.ts ui.ts api_test.ts reader_test.ts"
+  }
+}

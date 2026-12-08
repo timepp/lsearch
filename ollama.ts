@@ -207,6 +207,21 @@ function findModel(data: unknown): Record<string, unknown> | undefined {
   return isRecord(model) ? model : undefined;
 }
 
+function modelDigest(model: Record<string, unknown>): string {
+  if (typeof model.digest !== "string" || !model.digest) {
+    throw new Error("Ollama returned an invalid model digest.");
+  }
+  return model.digest;
+}
+
+export async function installedModelDigest(): Promise<string> {
+  const model = findModel(await ollama("/api/tags", undefined, 2000));
+  if (!model) {
+    throw new Error(`Model ${MODEL} is missing. Run: ollama pull ${MODEL}`);
+  }
+  return modelDigest(model);
+}
+
 export async function ensureOllama(host = systemHost): Promise<string> {
   async function consent(message: string): Promise<void> {
     if (!await host.confirm(message)) {
@@ -263,8 +278,5 @@ export async function ensureOllama(host = systemHost): Promise<string> {
     model = findModel(await ollama("/api/tags", undefined, 2000));
     if (!model) throw new Error(`Model ${MODEL} is missing after download.`);
   }
-  if (typeof model.digest !== "string" || !model.digest) {
-    throw new Error("Ollama returned an invalid model digest.");
-  }
-  return model.digest;
+  return modelDigest(model);
 }

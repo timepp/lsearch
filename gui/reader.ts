@@ -1,0 +1,103 @@
+import type { TextRange } from "../lsearch.ts";
+
+export const PAGE_SIZE = 2000;
+export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
+
+export function positiveInteger(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive safe integer.`);
+  }
+}
+
+export function pageForOffset(offset: number, pageSize = PAGE_SIZE): number {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error("Character offset must be a non-negative safe integer.");
+  }
+  positiveInteger(pageSize, "Page size");
+  return Math.floor(offset / pageSize) + 1;
+}
+
+export function viewportPageSize(
+  width: number,
+  height: number,
+  characterWidth: number,
+  lineHeight: number,
+): number {
+  if (
+    ![width, height, characterWidth, lineHeight].every(Number.isFinite) ||
+    width < 0 || height < 0 || characterWidth <= 0 || lineHeight <= 0
+  ) {
+    throw new Error("Invalid reader viewport or font measurements.");
+  }
+  const columns = Math.max(1, Math.floor(width / characterWidth));
+  const lines = Math.max(1, Math.floor(height / lineHeight));
+  return columns * lines;
+}
+
+const chapterHeading =
+  /^(?:(?:正文\s+)?第[0-9０-９一二三四五六七八九十百千万零〇两壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回卷部篇集].*|(?:序章|序言|前言|引子|楔子|序幕|终章|尾声|后记|番外)(?:[\s：:、].*)?|(?:chapter|book|part)\s+[0-9ivxlcdm]+\b.*|#{1,6}\s+\S.*|(?:书名|标题)[：:].+)$/iu;
+
+export function prepareBook(text: string) {
+  const offsets = new Uint32Array(text.length + 1);
+  const headings: TextRange[] = [];
+  let count = 0;
+  let offset = 0;
+  let firstText = -1;
+  let lineStart = 0;
+  function addHeading(lineEnd: number): void {
+    if (lineEnd - lineStart <= 80) {
+      const line = text.slice(offsets[lineStart], offsets[lineEnd]).trim();
+      const title = firstText >= lineStart && firstText < lineEnd &&
+        !/[。！？!?；;，,]/u.test(line);
+      if (line && (title || chapterHeading.test(line))) {
+        headings.push({ start: lineStart, end: lineEnd });
+      }
+    }
+  }
+  for (const character of text) {
+    offsets[count] = offset;
+    if (firstText < 0 && character.trim()) firstText = count;
+    if (character === "\n") {
+      addHeading(count);
+      lineStart = count + 1;
+    }
+    count++;
+    offset += character.length;
+  }
+  offsets[count] = offset;
+  addHeading(count);
+  return { text, offsets: offsets.subarray(0, count + 1), headings };
+}
+
+export type PreparedBook = ReturnType<typeof prepareBook>;
+
+export function slicePage(
+  book: PreparedBook,
+  contentId: number,
+  page: number,
+  pageSize = PAGE_SIZE,
+) {
+  positiveInteger(page, "Page");
+  positiveInteger(pageSize, "Page size");
+  const characters = book.offsets.length - 1;
+  const pages = Math.max(1, Math.ceil(characters / pageSize));
+  if (page > pages) throw new Error(`Page must be between 1 and ${pages}.`);
+  const start = (page - 1) * pageSize;
+  const end = Math.min(start + pageSize, characters);
+  return {
+    contentId,
+    page,
+    pages,
+    pageSize,
+    start,
+    end,
+    text: book.text.slice(book.offsets[start], book.offsets[end]),
+    headings: book.headings.filter((range) =>
+      range.start < end && range.end > start
+    )
+      .map((range) => ({
+        start: Math.max(start, range.start),
+        end: Math.min(end, range.end),
+      })),
+  };
+}

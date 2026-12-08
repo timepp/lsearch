@@ -1,7 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Index, IndexedSource, TextRange } from "./lsearch.ts";
 import { logSql, type SqlParameter } from "./sql.ts";
-import { ensureOllama, isRecord, MODEL, ollama } from "./ollama.ts";
+import {
+  ensureOllama,
+  installedModelDigest,
+  isRecord,
+  MODEL,
+  ollama,
+} from "./ollama.ts";
 
 const DIMENSIONS = 1024;
 const CHUNK_SIZE = 500;
@@ -160,7 +166,7 @@ function offer(
 export async function semanticSearch(
   index: Index,
   query: string,
-  { window = 1, topK = 5, verbose = false } = {},
+  { window = 1, topK = 5, verbose = false, cachedOnly = false } = {},
 ): Promise<SemanticMatch[]> {
   if (!query.trim()) throw new Error("Semantic query must contain text.");
   for (const [name, value] of Object.entries({ window, "top-k": topK })) {
@@ -174,11 +180,11 @@ export async function semanticSearch(
   }));
   if (!documents.some((document) => document.windows.length)) return [];
   const { db } = index;
-  // Release the keyword-search snapshot before network calls and cache writes.
-  db.exec("COMMIT");
+  // Keep the read-only snapshot stable; release writable snapshots for cache writes.
+  if (!cachedOnly) db.exec("COMMIT");
   const profile = JSON.stringify({
     model: MODEL,
-    digest: await ensureOllama(),
+    digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
     dimensions: DIMENSIONS,
     chunkSize: CHUNK_SIZE,
     overlap: OVERLAP,
@@ -197,6 +203,14 @@ export async function semanticSearch(
     if (!db.prepare(sql).get(source.id, source.sha256)) {
       throw new Error("Indexed content changed during semantic search; retry.");
     }
+    if (
+      cachedOnly &&
+      db.prepare("PRAGMA user_version").get()?.user_version === 2
+    ) {
+      throw new Error(
+        "Semantic cache is missing. Build it with the CLI first.",
+      );
+    }
   }
   for (const { source, windows } of documents) {
     const cacheSql = trace(
@@ -212,6 +226,11 @@ export async function semanticSearch(
         `Semantic index reused (${windows.length} passages): ${source.path}`,
       );
       continue;
+    }
+    if (cachedOnly) {
+      throw new Error(
+        `Semantic cache is missing for ${source.path} (window ${window}, current model digest). Build it with the CLI first.`,
+      );
     }
     console.error(
       `Building semantic index (${windows.length} passages, window ${window}): ${source.path}`,
@@ -263,7 +282,7 @@ export async function semanticSearch(
   const [queryVector] = await embed([
     `Instruct: ${INSTRUCTION}\nQuery: ${query}`,
   ]);
-  db.exec("BEGIN");
+  if (!cachedOnly) db.exec("BEGIN");
   const heap: SemanticMatch[] = [];
   for (const { source, windows } of documents) {
     checkContent(source);

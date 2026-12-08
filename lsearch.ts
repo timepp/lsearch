@@ -62,7 +62,7 @@ function encode(text: string): string {
   return Array.from(text, token).join(" ");
 }
 
-function openDatabase(path: string, readOnly = false): DatabaseSync {
+export function openDatabase(path: string, readOnly = false): DatabaseSync {
   const db = new DatabaseSync(path, { readOnly });
   try {
     db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
@@ -262,6 +262,57 @@ function printStatus(db: DatabaseSync, path: string, verbose: boolean): void {
   }
 }
 
+function indexedSources(
+  db: DatabaseSync,
+  requestedPath?: string,
+  built = new Set<number>(),
+): IndexedSource[] {
+  const pathsByContent = new Map<number, string[]>();
+  for (const source of sourcePaths(db)) {
+    const paths = pathsByContent.get(source.contentId);
+    if (paths) paths.push(source.path);
+    else pathsByContent.set(source.contentId, [source.path]);
+  }
+  const rows = requestedPath === undefined
+    ? db.prepare("SELECT id, sha256, body FROM content").all()
+    : db.prepare(`
+      SELECT id, sha256, body FROM content
+      WHERE id = (SELECT content_id FROM source WHERE path = ?)
+    `).all(requestedPath);
+  return rows.map((row): IndexedSource => {
+    if (
+      typeof row.id !== "number" || typeof row.body !== "string" ||
+      typeof row.sha256 !== "string"
+    ) {
+      throw new Error("The lsearch index has invalid content metadata.");
+    }
+    const paths = pathsByContent.get(row.id);
+    if (!paths?.length) {
+      throw new Error("Indexed content has no registered source.");
+    }
+    const sourcePath = requestedPath ?? paths[0];
+    return {
+      id: row.id,
+      path: sourcePath,
+      aliases: paths.filter((path) => path !== sourcePath),
+      sha256: row.sha256,
+      body: row.body,
+      reused: !built.has(row.id),
+    };
+  }).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function openCachedIndex(database: string): Index {
+  const path = resolve(database);
+  const db = openDatabase(path, true);
+  try {
+    return { db, path, sources: indexedSources(db) };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
 export async function openIndex(
   filename?: string,
   database = join(Deno.cwd(), "lsearch.index"),
@@ -351,39 +402,7 @@ export async function openIndex(
       throw error;
     }
     db.exec("BEGIN");
-    const pathsByContent = new Map<number, string[]>();
-    for (const source of sourcePaths(db)) {
-      const paths = pathsByContent.get(source.contentId);
-      if (paths) paths.push(source.path);
-      else pathsByContent.set(source.contentId, [source.path]);
-    }
-    const rows = requestedPath === undefined
-      ? db.prepare("SELECT id, sha256, body FROM content").all()
-      : db.prepare(`
-        SELECT id, sha256, body FROM content
-        WHERE id = (SELECT content_id FROM source WHERE path = ?)
-      `).all(requestedPath);
-    const sources = rows.map((row): IndexedSource => {
-      if (
-        typeof row.id !== "number" || typeof row.body !== "string" ||
-        typeof row.sha256 !== "string"
-      ) {
-        throw new Error("The lsearch index has invalid content metadata.");
-      }
-      const paths = pathsByContent.get(row.id);
-      if (!paths?.length) {
-        throw new Error("Indexed content has no registered source.");
-      }
-      const sourcePath = requestedPath ?? paths[0];
-      return {
-        id: row.id,
-        path: sourcePath,
-        aliases: paths.filter((path) => path !== sourcePath),
-        sha256: row.sha256,
-        body: row.body,
-        reused: !built.has(row.id),
-      };
-    }).sort((a, b) => a.path.localeCompare(b.path));
+    const sources = indexedSources(db, requestedPath, built);
     if (
       requestedPath !== undefined && sources.length !== 1
     ) {

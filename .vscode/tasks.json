@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "打开小说书库 GUI",
+      "type": "process",
+      "command": "deno",
+      "args": [
+        "task",
+        "gui",
+        "${env:OneDriveConsumer}\\fun\\novel\\col.db"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ]
+}
