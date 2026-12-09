@@ -16,12 +16,14 @@ body {
 }
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 button,
 input,
-select {
+select,
+textarea {
   border: 1px solid #d5dad3;
   border-radius: 6px;
 }
@@ -40,7 +42,8 @@ button:disabled {
   cursor: default;
 }
 input,
-select {
+select,
+textarea {
   padding: 9px 10px;
   background: #fffefa;
   color: inherit;
@@ -112,7 +115,7 @@ h1 span {
 .query-row > button {
   flex-shrink: 0;
 }
-.search-history {
+.reader-dialog {
   width: min(520px, calc(100vw - 32px));
   max-height: 70dvh;
   padding: 16px;
@@ -121,24 +124,24 @@ h1 span {
   color: inherit;
   background: #f9f9f3;
 }
-.search-history[open] {
+.reader-dialog[open] {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
-.search-history::backdrop {
+.reader-dialog::backdrop {
   background: #0005;
 }
-.search-history header {
+.reader-dialog header {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-.search-history h2 {
+.reader-dialog h2 {
   margin: 0;
   font-size: 16px;
 }
-.search-history button {
+.reader-dialog button {
   font-size: 12px;
 }
 .history-items {
@@ -154,6 +157,37 @@ h1 span {
   text-align: left;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+.dialog-form textarea {
+  width: 100%;
+  resize: vertical;
+  padding: 8px;
+}
+.background-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.background-option input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  accent-color: #315d4e;
+}
+.background-option output {
+  min-width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+#background-file {
+  width: 100%;
 }
 .search-form > .hint {
   white-space: nowrap;
@@ -333,12 +367,36 @@ h1 span {
   text-shadow: none;
 }
 .reading-area {
+  position: relative;
+  isolation: isolate;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 20px 32px 24px;
+}
+.reading-background {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.reading-background img {
+  position: absolute;
+  top: -40px;
+  left: -40px;
+  width: calc(100% + 80px);
+  height: calc(100% + 80px);
+  object-fit: cover;
+  filter: blur(var(--reading-background-blur));
+}
+.reading-background::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgb(244 242 235 / var(--reading-background-softness));
 }
 .page-text {
   flex: 1;
@@ -358,6 +416,19 @@ h1 span {
 }
 .page-text strong {
   font-weight: 700;
+}
+.selection-toolbar {
+  position: fixed;
+  z-index: 10;
+  padding: 4px;
+  border: 1px solid #d5dad3;
+  border-radius: 6px;
+  background: #fffefa;
+  box-shadow: 0 3px 12px #0002;
+}
+.selection-toolbar button {
+  padding: 6px 10px;
+  font-size: 12px;
 }
 .welcome {
   padding-top: 17vh;

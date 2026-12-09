@@ -1,16 +1,136 @@
 import assert from "node:assert/strict";
 import {
   findBoundary,
+  formatPersonNames,
   MAX_RENDER_CHARACTERS,
   offsetForProgress,
   pageForOffset,
+  parsePersonNames,
+  personNameHue,
+  personNameRanges,
   prepareBook,
   readingCharacters,
   searchStart,
   sliceExcerpt,
   slicePage,
+  validateBackgroundSettings,
+  validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("reading background validates blur and softness settings before persistence", () => {
+  assert.deepEqual(validateBackgroundSettings({ blur: 0, softness: 100 }), {
+    blur: 0,
+    softness: 100,
+  });
+  assert.deepEqual(validateBackgroundSettings({ blur: 20, softness: 0 }), {
+    blur: 20,
+    softness: 0,
+  });
+  for (
+    const value of [
+      null,
+      {},
+      { blur: -1, softness: 75 },
+      { blur: 21, softness: 75 },
+      { blur: 4.5, softness: 75 },
+      { blur: 4, softness: 101 },
+      { blur: 4, softness: NaN },
+      { blur: "4", softness: 75 },
+    ]
+  ) {
+    assert.throws(() => validateBackgroundSettings(value), /背景设置/u);
+  }
+});
+
+Deno.test("person editor parses space-separated names, preserves order and removes duplicates", () => {
+  assert.deepEqual(parsePersonNames("  张三 李四\t小😀\n张三  "), [
+    "张三",
+    "李四",
+    "小😀",
+  ]);
+  assert.deepEqual(parsePersonNames(" \t\n"), []);
+  const names = ["张三", "Mark Twain", '李"四', "小😀"];
+  assert.equal(formatPersonNames(["张三", "李四"]), "张三 李四");
+  assert.deepEqual(parsePersonNames(formatPersonNames(names)), names);
+  for (const text of ['"未结束', '"张三"李四', '""', '"跨\\n行"']) {
+    assert.throws(() => parsePersonNames(text));
+  }
+});
+
+Deno.test("person storage rejects invalid names and duplicate palette entries", () => {
+  assert.deepEqual(validatePersonNames(["张三", "小😀"]), ["张三", "小😀"]);
+  for (
+    const value of [null, {}, [1], [""], [" 张三"], ["跨\n行"], [
+      "张三",
+      "张三",
+    ]]
+  ) {
+    assert.throws(() => validatePersonNames(value), /人名列表/u);
+  }
+});
+
+Deno.test("person colors fill successive hue gaps without repeating earlier colors", () => {
+  assert.deepEqual(
+    Array.from({ length: 25 }, (_, index) => personNameHue(index)),
+    [
+      0,
+      120,
+      240,
+      60,
+      180,
+      300,
+      30,
+      90,
+      150,
+      210,
+      270,
+      330,
+      15,
+      45,
+      75,
+      105,
+      135,
+      165,
+      195,
+      225,
+      255,
+      285,
+      315,
+      345,
+      7.5,
+    ],
+  );
+  assert.equal(
+    new Set(Array.from({ length: 1000 }, (_, index) => personNameHue(index)))
+      .size,
+    1000,
+  );
+  assert.throws(() => personNameHue(-1), /index/u);
+});
+
+Deno.test("person names match literal text with stable colors and Unicode source offsets", () => {
+  const text = "😀张三丰遇见张三和小😀，张三又找A+B。小😀在等。";
+  const characters = Array.from(text);
+  const matches = personNameRanges(text, ["张三", "小😀", "张三丰", "A+B"]);
+  assert.deepEqual(
+    matches.map(({ start, end, hue }) => ({
+      text: characters.slice(start, end).join(""),
+      hue,
+    })),
+    [
+      { text: "张三丰", hue: 240 },
+      { text: "张三", hue: 0 },
+      { text: "小😀", hue: 120 },
+      { text: "张三", hue: 0 },
+      { text: "A+B", hue: 60 },
+      { text: "小😀", hue: 120 },
+    ],
+  );
+  assert.deepEqual(personNameRanges(text, []), []);
+  assert.deepEqual(personNameRanges(text, ["不存在"]), []);
+  assert.throws(() => personNameRanges(text, [""]), /contain text/u);
+});
 
 Deno.test("compact text removes whitespace and maps paragraph markers to original Unicode offsets", () => {
   const text = " \t书😀 名\r\n \r\n　第一章\t起始\u2028正文\u2029末尾 \n";

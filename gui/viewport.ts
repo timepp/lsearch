@@ -3,14 +3,28 @@ import type { BookExcerpt } from "./api.ts";
 import {
   findBoundary,
   MAX_RENDER_CHARACTERS,
+  type PersonNameRange,
   readingCharacters,
   viewportPageSize,
 } from "./reader.ts";
 
 export class ViewportReader {
   compact = false;
+  private readSelection?: (range: Range) => string | undefined;
 
   constructor(private readonly viewport: HTMLElement) {}
+
+  selection(): { text: string; rect: DOMRect } | undefined {
+    const selection = document.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return;
+    const range = selection.getRangeAt(0);
+    if (
+      !this.viewport.contains(range.startContainer) ||
+      !this.viewport.contains(range.endContainer)
+    ) return;
+    const text = this.readSelection?.(range);
+    if (text) return { text, rect: range.getBoundingClientRect() };
+  }
 
   capacity(): number {
     const style = getComputedStyle(this.viewport);
@@ -32,7 +46,9 @@ export class ViewportReader {
     excerpt: BookExcerpt,
     highlights: readonly TextRange[],
     backwards = false,
+    people: readonly PersonNameRange[] = [],
   ): TextRange {
+    this.readSelection = undefined;
     if (excerpt.end - excerpt.start > MAX_RENDER_CHARACTERS) {
       throw new Error("Reading excerpt exceeds the DOM rendering limit.");
     }
@@ -60,10 +76,14 @@ export class ViewportReader {
     });
     const headings = excerpt.headings.map(project);
     const matches = highlights.map(project);
+    const names = people.map((range) => ({
+      ...project(range),
+      hue: range.hue,
+    }));
     const flow = document.createElement("div");
     const spans: { node: Text; start: number; end: number }[] = [];
     const boundaries = new Set([0, characters.length]);
-    const ranges = [...headings, ...matches];
+    const ranges = [...headings, ...matches, ...names];
     for (const range of ranges) {
       boundaries.add(range.start);
       boundaries.add(range.end);
@@ -91,6 +111,16 @@ export class ViewportReader {
         separator.append(child);
         child = separator;
       }
+      const person = names.find((range) =>
+        range.start <= start && range.end >= end
+      );
+      if (person) {
+        const name = document.createElement("span");
+        name.className = "person-name";
+        name.style.color = `hsl(${person.hue} 65% 35%)`;
+        name.append(child);
+        child = name;
+      }
       if (
         headings.some((range) => range.start <= start && range.end >= end)
       ) {
@@ -112,6 +142,35 @@ export class ViewportReader {
     this.viewport.scrollTop = 0;
     this.viewport.scrollLeft = 0;
     if (!characters.length) return { start: excerpt.start, end: excerpt.end };
+
+    let visible: TextRange = { start: excerpt.start, end: excerpt.end };
+    this.readSelection = (selection) => {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(flow);
+      prefix.setEnd(selection.startContainer, selection.startOffset);
+      const startUnit = prefix.toString().length;
+      prefix.setEnd(selection.endContainer, selection.endOffset);
+      const endUnit = prefix.toString().length;
+      const start = findBoundary(
+        characters.length,
+        (index) => offsets[index] >= startUnit,
+      );
+      const end = findBoundary(
+        characters.length,
+        (index) => offsets[index] >= endUnit,
+      );
+      if (start >= end) return;
+      const sourceStart = characters[start].start;
+      const sourceEnd = characters[end - 1].end;
+      if (
+        excerpt.start + sourceStart < visible.start ||
+        excerpt.start + sourceEnd > visible.end
+      ) return;
+      const text = Array.from(excerpt.text).slice(sourceStart, sourceEnd).join(
+        "",
+      ).trim();
+      if (text && !/[\r\n\u2028\u2029]/u.test(text)) return text;
+    };
 
     const point = (offset: number, end = false) => {
       const span =
@@ -151,10 +210,11 @@ export class ViewportReader {
         range(start, characters.length).getBoundingClientRect().top - box.top,
       );
       flow.style.transform = `translateY(-${shift}px)`;
-      return {
+      visible = {
         start: excerpt.start + (start ? characters[start].start : 0),
         end: excerpt.end,
       };
+      return visible;
     }
     const end = Math.max(
       1,
@@ -166,11 +226,12 @@ export class ViewportReader {
       ),
     );
     if (end < characters.length) range(end, characters.length).deleteContents();
-    return {
+    visible = {
       start: excerpt.start,
       end: end < characters.length
         ? excerpt.start + characters[end].start
         : excerpt.end,
     };
+    return visible;
   }
 }

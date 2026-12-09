@@ -1,5 +1,6 @@
 import { createClient } from "@timepp/dui/client";
 import { ViewportReader } from "./viewport.ts";
+import { ReadingBackground } from "./background.ts";
 import type {
   BackendAPI,
   Book,
@@ -10,11 +11,16 @@ import type {
 } from "./api.ts";
 import {
   CLIENT_BOOK_LIMIT,
+  DEFAULT_BACKGROUND_SETTINGS,
+  formatPersonNames,
   offsetForProgress,
+  parsePersonNames,
+  personNameRanges,
   prepareBook,
   type PreparedBook,
   searchStart,
   sliceExcerpt,
+  validatePersonNames,
 } from "./reader.ts";
 
 const api = createClient<BackendAPI>();
@@ -79,8 +85,13 @@ document.body.innerHTML = `
       <label>字号 <input id="reader-font-size" type="number" min="12" max="40" step="1" value="19" required aria-label="正文字号">px</label>
       <label><input id="reader-compact" type="checkbox">紧凑模式</label>
       <button type="submit">应用</button>
+      <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
+      <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
     </form>
     <div id="reading-area" class="reading-area">
+      <div id="reading-background" class="reading-background" aria-hidden="true" hidden>
+        <img id="reading-background-image" alt="" draggable="false">
+      </div>
       <article id="page-text" class="page-text" aria-label="书籍正文">
         <div class="welcome"><span>书中有你想找的答案。</span><p>关键词检索 · 语义搜索 · 本地缓存阅读</p></div>
       </article>
@@ -96,13 +107,50 @@ document.body.innerHTML = `
       <p id="page-info" class="hint">按需显示当前文字 · 按全文字符比例跳转</p>
     </footer>
   </main>
-  <dialog id="search-history" class="search-history" aria-labelledby="history-title">
+  <dialog id="search-history" class="reader-dialog" aria-labelledby="history-title">
     <header>
       <h2 id="history-title">搜索历史</h2>
       <button id="history-close" type="button">关闭</button>
     </header>
     <div id="history-items" class="history-items"></div>
   </dialog>
+  <dialog id="person-editor" class="reader-dialog" aria-labelledby="person-editor-title">
+    <form id="person-names-form" class="dialog-form" autocomplete="off">
+      <header>
+        <h2 id="person-editor-title">编辑人名</h2>
+        <button id="person-names-cancel" type="button">取消</button>
+      </header>
+      <label for="person-names">人名（空格分隔）</label>
+      <textarea id="person-names" rows="6" autocomplete="off" spellcheck="false" aria-describedby="person-names-hint" autofocus></textarea>
+      <p id="person-names-hint" class="hint">按列表顺序分配颜色；含空格的人名用双引号包裹。清空可取消全部标记。</p>
+      <div id="person-names-error" class="notice" role="status" aria-live="polite"></div>
+      <button class="primary" type="submit">保存</button>
+    </form>
+  </dialog>
+  <dialog id="background-dialog" class="reader-dialog" aria-labelledby="background-title">
+    <form id="background-form" class="dialog-form">
+      <header>
+        <h2 id="background-title">阅读背景</h2>
+        <button id="background-close" type="button">关闭</button>
+      </header>
+      <label for="background-file">选择本地图片</label>
+      <input id="background-file" type="file" accept="image/*">
+      <label class="background-option">模糊
+        <input id="background-blur" type="range" min="0" max="20" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.blur}">
+        <output id="background-blur-value" for="background-blur">${DEFAULT_BACKGROUND_SETTINGS.blur} px</output>
+      </label>
+      <label class="background-option">柔化
+        <input id="background-softness" type="range" min="0" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.softness}">
+        <output id="background-softness-value" for="background-softness">${DEFAULT_BACKGROUND_SETTINGS.softness}%</output>
+      </label>
+      <p class="hint">图片保存在本机浏览器，重新打开后自动恢复。柔化通过浅色蒙层降低背景对比度，保持正文清晰。</p>
+      <div id="background-error" class="notice" role="status" aria-live="polite"></div>
+      <button id="background-clear" type="button">清除背景</button>
+    </form>
+  </dialog>
+  <div id="selection-toolbar" class="selection-toolbar" role="toolbar" aria-label="选中文字操作" hidden>
+    <button id="mark-person" type="button">标记人名</button>
+  </div>
 `;
 
 function element<T extends HTMLElement>(id: string, type: new () => T): T {
@@ -121,6 +169,21 @@ const bookFilter = element("book-filter", HTMLInputElement);
 const searchButton = element("search-button", HTMLButtonElement);
 const historyDialog = element("search-history", HTMLDialogElement);
 const historyItems = element("history-items", HTMLDivElement);
+const personEditor = element("person-editor", HTMLDialogElement);
+const personNamesInput = element("person-names", HTMLTextAreaElement);
+const personNamesError = element("person-names-error", HTMLDivElement);
+const editPersonNames = element("edit-person-names", HTMLButtonElement);
+const backgroundDialog = element("background-dialog", HTMLDialogElement);
+const backgroundFile = element("background-file", HTMLInputElement);
+const backgroundBlur = element("background-blur", HTMLInputElement);
+const backgroundSoftness = element("background-softness", HTMLInputElement);
+const backgroundError = element("background-error", HTMLDivElement);
+const backgroundClear = element("background-clear", HTMLButtonElement);
+const background = new ReadingBackground(
+  element("reading-background", HTMLDivElement),
+  element("reading-background-image", HTMLImageElement),
+);
+let editingBook: Book | undefined;
 const searchHistoryKey = "lsearch.search.history";
 const previous = element("previous", HTMLButtonElement);
 const next = element("next", HTMLButtonElement);
@@ -130,6 +193,8 @@ const resultsPrev = element("results-prev", HTMLButtonElement);
 const resultsNext = element("results-next", HTMLButtonElement);
 const article = element("page-text", HTMLElement);
 const reader = new ViewportReader(article);
+const selectionToolbar = element("selection-toolbar", HTMLDivElement);
+let selectedName: { book: Book; text: string } | undefined;
 let library: Library | undefined;
 let readingBook: Book | undefined;
 let currentPage: Pick<BookExcerpt, "start" | "end"> | undefined;
@@ -143,17 +208,22 @@ let cachedBook:
   | { id: number; sha256: string; prepared: PreparedBook }
   | undefined;
 
-async function run(action: () => void | Promise<void>): Promise<void> {
-  notice.textContent = "";
-  notice.classList.remove("error");
-  notice.setAttribute("role", "status");
+async function run(
+  action: () => void | Promise<void>,
+  feedback: HTMLElement = notice,
+): Promise<void> {
+  feedback.textContent = "";
+  feedback.classList.remove("error");
+  feedback.setAttribute("role", "status");
   try {
     await action();
   } catch (error) {
     console.error(error);
-    notice.textContent = error instanceof Error ? error.message : String(error);
-    notice.classList.add("error");
-    notice.setAttribute("role", "alert");
+    feedback.textContent = error instanceof Error
+      ? error.message
+      : String(error);
+    feedback.classList.add("error");
+    feedback.setAttribute("role", "alert");
   }
 }
 
@@ -170,6 +240,55 @@ function readSearchHistory(): string[] {
     throw new Error("保存的搜索历史无效，请检查 localStorage 中的搜索历史。");
   }
   return history;
+}
+
+function personNamesKey(book: Book): string {
+  return `lsearch.reader.names.${book.sha256}`;
+}
+
+function readPersonNames(book: Book): string[] {
+  const stored = localStorage.getItem(personNamesKey(book));
+  if (stored === null) return [];
+  return validatePersonNames(JSON.parse(stored));
+}
+
+function hideSelectionToolbar(): void {
+  selectionToolbar.hidden = true;
+  selectedName = undefined;
+}
+
+async function namesForExcerpt(book: Book, excerpt: BookExcerpt) {
+  const names = readPersonNames(book);
+  if (!names.length) return [];
+  const padding = names.reduce(
+    (length, name) => Math.max(length, Array.from(name).length),
+    1,
+  ) - 1;
+  const start = Math.max(0, excerpt.start - padding);
+  const end = Math.min(book.characters, excerpt.end + padding);
+  let text: string;
+  if (cachedBook?.id === book.id && cachedBook.sha256 === book.sha256) {
+    const prepared = cachedBook.prepared;
+    text = prepared.text.slice(prepared.offsets[start], prepared.offsets[end]);
+  } else {
+    const [before, after] = await Promise.all([
+      start < excerpt.start
+        ? api.getExcerpt(book.id, start, excerpt.start - start)
+        : undefined,
+      end > excerpt.end
+        ? api.getExcerpt(book.id, excerpt.end, end - excerpt.end)
+        : undefined,
+    ]);
+    if ([before, after].some((part) => part && part.sha256 !== book.sha256)) {
+      throw new Error("书籍内容已更新，请刷新书库后重新打开。");
+    }
+    text = (before?.text ?? "") + excerpt.text + (after?.text ?? "");
+  }
+  return personNameRanges(text, names).map((range) => ({
+    start: range.start + start,
+    end: range.end + start,
+    hue: range.hue,
+  })).filter((range) => range.start < excerpt.end && range.end > excerpt.start);
 }
 
 function tab(name: "books" | "results"): void {
@@ -232,6 +351,7 @@ function renderBooks(): void {
 
 function renderPageControls(): void {
   if (!currentPage || !readingBook) return;
+  editPersonNames.disabled = false;
   const page = currentPage;
   progress.disabled = false;
   progress.value =
@@ -255,6 +375,7 @@ async function navigate(
   backwards = false,
 ): Promise<boolean> {
   clearTimeout(progressTimer);
+  hideSelectionToolbar();
   const request = ++navigationRequest;
   const capacity = reader.capacity();
   backwards = backwards || (offset === book.characters && offset > 0);
@@ -286,8 +407,10 @@ async function navigate(
   if (response.sha256 !== book.sha256) {
     throw new Error("书籍内容已更新，请刷新书库后重新打开。");
   }
+  const people = await namesForExcerpt(book, response);
+  if (request !== navigationRequest) return false;
   const changedBook = readingBook?.id !== book.id;
-  currentPage = reader.show(response, match?.ranges ?? [], backwards);
+  currentPage = reader.show(response, match?.ranges ?? [], backwards, people);
   readingBook = book;
   selectedMatch = match;
   element("reader", HTMLElement).setAttribute(
@@ -463,13 +586,19 @@ async function loadLibrary(): Promise<void> {
       book.id === readingBook?.id && book.sha256 === readingBook.sha256
     )
   ) {
+    hideSelectionToolbar();
     navigationRequest++;
     readingBook = undefined;
     currentPage = undefined;
     selectedMatch = undefined;
     previousStarts = [];
     article.textContent = "书库内容已更新，请重新选择书籍。";
-    previous.disabled = next.disabled = progress.disabled = true;
+    previous.disabled =
+      next.disabled =
+      progress.disabled =
+      editPersonNames.disabled =
+        true;
+    personEditor.close();
     progress.value = "0";
     progressValue.value = "0.0%";
     progress.setAttribute("aria-valuetext", progressValue.value);
@@ -484,6 +613,141 @@ element("books-tab", HTMLButtonElement).onclick = () => tab("books");
 element("results-tab", HTMLButtonElement).onclick = () => tab("results");
 bookFilter.oninput = renderBooks;
 element("refresh", HTMLButtonElement).onclick = () => void run(loadLibrary);
+document.addEventListener("selectionchange", () => {
+  const selection = reader.selection();
+  if (
+    !readingBook || !selection || historyDialog.open || personEditor.open ||
+    backgroundDialog.open
+  ) {
+    hideSelectionToolbar();
+    return;
+  }
+  selectedName = { book: readingBook, text: selection.text };
+  selectionToolbar.hidden = false;
+  const rect = selection.rect;
+  const width = selectionToolbar.offsetWidth;
+  const height = selectionToolbar.offsetHeight;
+  selectionToolbar.style.left = `${
+    Math.max(
+      8,
+      Math.min(rect.left + rect.width / 2 - width / 2, innerWidth - width - 8),
+    )
+  }px`;
+  const top = rect.top - height - 8;
+  selectionToolbar.style.top = `${
+    Math.max(
+      8,
+      Math.min(top >= 8 ? top : rect.bottom + 8, innerHeight - height - 8),
+    )
+  }px`;
+});
+document.addEventListener("pointerdown", (event) => {
+  if (
+    event.target instanceof Node &&
+    !article.contains(event.target) && !selectionToolbar.contains(event.target)
+  ) hideSelectionToolbar();
+});
+selectionToolbar.onpointerdown = (event) => event.preventDefault();
+element("mark-person", HTMLButtonElement).onclick = () =>
+  void run(async () => {
+    const selected = selectedName;
+    if (!selected || selected.book.sha256 !== readingBook?.sha256) {
+      throw new Error("请先在当前书籍正文中选择人名。");
+    }
+    const names = readPersonNames(selected.book);
+    if (!names.includes(selected.text)) {
+      localStorage.setItem(
+        personNamesKey(selected.book),
+        JSON.stringify([...names, selected.text]),
+      );
+    }
+    hideSelectionToolbar();
+    document.getSelection()?.removeAllRanges();
+    await resizePages();
+  });
+globalThis.addEventListener("resize", hideSelectionToolbar);
+document.addEventListener("scroll", hideSelectionToolbar, true);
+editPersonNames.onclick = () =>
+  void run(() => {
+    if (!readingBook) throw new Error("请先打开一本书。");
+    const names = readPersonNames(readingBook);
+    editingBook = readingBook;
+    personNamesInput.value = formatPersonNames(names);
+    personNamesError.textContent = "";
+    personNamesError.classList.remove("error");
+    personNamesError.setAttribute("role", "status");
+    hideSelectionToolbar();
+    personEditor.showModal();
+    personNamesInput.focus();
+  });
+element("person-names-cancel", HTMLButtonElement).onclick = () =>
+  personEditor.close();
+personEditor.onclose = () => editingBook = undefined;
+element("person-names-form", HTMLFormElement).onsubmit = (event) => {
+  event.preventDefault();
+  void run(async () => {
+    if (!editingBook || editingBook.sha256 !== readingBook?.sha256) {
+      throw new Error("书籍已变化，请重新打开人名编辑窗口。");
+    }
+    const names = parsePersonNames(personNamesInput.value);
+    localStorage.setItem(personNamesKey(editingBook), JSON.stringify(names));
+    await resizePages();
+    personEditor.close();
+  }, personNamesError);
+};
+function syncBackgroundControls(): void {
+  backgroundBlur.value = String(background.settings.blur);
+  backgroundSoftness.value = String(background.settings.softness);
+  element("background-blur-value", HTMLOutputElement).value =
+    `${background.settings.blur} px`;
+  element("background-softness-value", HTMLOutputElement).value =
+    `${background.settings.softness}%`;
+}
+element("background-button", HTMLButtonElement).onclick = () => {
+  hideSelectionToolbar();
+  syncBackgroundControls();
+  backgroundDialog.showModal();
+};
+element("background-close", HTMLButtonElement).onclick = () =>
+  backgroundDialog.close();
+element("background-form", HTMLFormElement).onsubmit = (event) =>
+  event.preventDefault();
+async function updateBackgroundImage(
+  action: () => Promise<void>,
+): Promise<void> {
+  backgroundFile.disabled = backgroundClear.disabled = true;
+  try {
+    await action();
+  } finally {
+    backgroundFile.disabled = backgroundClear.disabled = false;
+    backgroundFile.value = "";
+  }
+}
+backgroundFile.onchange = () => {
+  const file = backgroundFile.files?.[0];
+  if (!file) return;
+  void run(
+    () => updateBackgroundImage(() => background.choose(file)),
+    backgroundError,
+  );
+};
+backgroundClear.onclick = () =>
+  void run(
+    () => updateBackgroundImage(() => background.clear()),
+    backgroundError,
+  );
+function applyBackgroundFilters(): void {
+  try {
+    background.setFilters({
+      blur: backgroundBlur.valueAsNumber,
+      softness: backgroundSoftness.valueAsNumber,
+    });
+  } finally {
+    syncBackgroundControls();
+  }
+}
+backgroundBlur.oninput = backgroundSoftness.oninput = () =>
+  void run(applyBackgroundFilters, backgroundError);
 element("history-button", HTMLButtonElement).onclick = () =>
   void run(() => {
     const history = readSearchHistory();
@@ -581,7 +845,7 @@ progress.oninput = () => {
 progress.onchange = seekProgress;
 document.addEventListener("keydown", (event) => {
   if (
-    historyDialog.open ||
+    historyDialog.open || personEditor.open || backgroundDialog.open ||
     event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
     (event.target instanceof HTMLElement &&
       event.target.closest(
@@ -658,5 +922,7 @@ await run(async () => {
     element("reader-compact", HTMLInputElement).checked = settings.compact;
     await applyReaderSettings(false);
   }
+  await background.restore();
+  syncBackgroundControls();
   await document.fonts.ready;
 });

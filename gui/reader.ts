@@ -4,6 +4,119 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export interface BackgroundSettings {
+  blur: number;
+  softness: number;
+}
+
+export const DEFAULT_BACKGROUND_SETTINGS: Readonly<BackgroundSettings> = {
+  blur: 4,
+  softness: 75,
+};
+
+export function validateBackgroundSettings(value: unknown): BackgroundSettings {
+  if (
+    typeof value !== "object" || value === null ||
+    !("blur" in value) || typeof value.blur !== "number" ||
+    !Number.isInteger(value.blur) || value.blur < 0 || value.blur > 20 ||
+    !("softness" in value) || typeof value.softness !== "number" ||
+    !Number.isInteger(value.softness) || value.softness < 0 ||
+    value.softness > 100
+  ) {
+    throw new Error(
+      "背景设置无效：模糊须为 0–20 px 的整数，柔化须为 0–100% 的整数。",
+    );
+  }
+  return { blur: value.blur, softness: value.softness };
+}
+
+export interface PersonNameRange extends TextRange {
+  hue: number;
+}
+
+export function validatePersonNames(value: unknown): string[] {
+  if (
+    !Array.isArray(value) ||
+    !value.every((name): name is string =>
+      typeof name === "string" && name.trim().length > 0 &&
+      name === name.trim() && !/[\r\n\u2028\u2029]/u.test(name) &&
+      Array.from(name).length <= MAX_RENDER_CHARACTERS
+    ) ||
+    new Set(value).size !== value.length
+  ) {
+    throw new Error(
+      `人名列表格式无效：每项须为非空单行文字，长度至多 ${MAX_RENDER_CHARACTERS} 字符，且各项唯一。`,
+    );
+  }
+  return value;
+}
+
+export function formatPersonNames(names: readonly string[]): string {
+  return names.map((name) => /[\s"]/u.test(name) ? JSON.stringify(name) : name)
+    .join(" ");
+}
+
+export function parsePersonNames(text: string): string[] {
+  const input = text.trim();
+  const tokens = /("(?:[^"\\]|\\.)*"|[^\s"]+)(?:\s+|$)/guy;
+  const names: unknown[] = [];
+  let position = 0;
+  while (position < input.length) {
+    const match = tokens.exec(input);
+    if (!match) {
+      throw new Error(
+        "请用空格分隔人名，含空格或双引号的人名使用 JSON 双引号格式。",
+      );
+    }
+    names.push(match[1].startsWith('"') ? JSON.parse(match[1]) : match[1]);
+    position = tokens.lastIndex;
+  }
+  return validatePersonNames([...new Set(names)]);
+}
+
+export function personNameHue(index: number): number {
+  if (!Number.isSafeInteger(index) || index < 0) {
+    throw new Error("Person name index must be a non-negative safe integer.");
+  }
+  if (index < 6) return [0, 120, 240, 60, 180, 300][index];
+  index -= 6;
+  let count = 6;
+  let step = 30;
+  while (index >= count) {
+    index -= count;
+    count *= 2;
+    step /= 2;
+  }
+  return (2 * index + 1) * step;
+}
+
+export function personNameRanges(
+  text: string,
+  names: readonly string[],
+): PersonNameRange[] {
+  if (!names.length) return [];
+  if (names.some((name) => !name.length)) {
+    throw new Error("Person names must contain text.");
+  }
+  const pattern = [...names].sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
+  const result: PersonNameRange[] = [];
+  let unit = 0;
+  let offset = 0;
+  for (const match of text.matchAll(new RegExp(pattern, "gu"))) {
+    offset += Array.from(text.slice(unit, match.index)).length;
+    const end = offset + Array.from(match[0]).length;
+    result.push({
+      start: offset,
+      end,
+      hue: personNameHue(names.indexOf(match[0])),
+    });
+    offset = end;
+    unit = match.index + match[0].length;
+  }
+  return result;
+}
+
 export function readingCharacters(
   text: string,
   compact = false,
