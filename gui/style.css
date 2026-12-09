@@ -175,7 +175,8 @@ h1 span {
   gap: 10px;
   font-size: 13px;
 }
-.background-option input {
+.background-option input,
+.background-option select {
   flex: 1;
   min-width: 0;
   padding: 0;
@@ -188,6 +189,9 @@ h1 span {
 }
 #background-file {
   width: 100%;
+}
+#background-form {
+  overflow: auto;
 }
 .search-form > .hint {
   white-space: nowrap;
@@ -391,12 +395,14 @@ h1 span {
   height: calc(100% + 80px);
   object-fit: cover;
   filter: blur(var(--reading-background-blur));
+  opacity: calc(1 - var(--reading-background-softness));
 }
 .reading-background::after {
   content: "";
   position: absolute;
   inset: 0;
-  background: rgb(244 242 235 / var(--reading-background-softness));
+  background: var(--reading-background-gradient);
+  opacity: var(--reading-background-gradient-opacity);
 }
 .page-text {
   flex: 1;

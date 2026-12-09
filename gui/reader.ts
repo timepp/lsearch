@@ -4,14 +4,41 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export const BACKGROUND_GRADIENT_DIRECTIONS = [
+  { value: "to top", label: "下 → 上" },
+  { value: "to top right", label: "左下 → 右上" },
+  { value: "to right", label: "左 → 右" },
+  { value: "to bottom right", label: "左上 → 右下" },
+  { value: "to bottom", label: "上 → 下" },
+  { value: "to bottom left", label: "右上 → 左下" },
+  { value: "to left", label: "右 → 左" },
+  { value: "to top left", label: "右下 → 左上" },
+  { value: "center-out", label: "中心 → 四周" },
+  { value: "outside-in", label: "四周 → 中心" },
+] as const;
+
 export interface BackgroundSettings {
   blur: number;
   softness: number;
+  gradient: {
+    enabled: boolean;
+    color: string;
+    direction: typeof BACKGROUND_GRADIENT_DIRECTIONS[number]["value"];
+    opacity: number;
+    range: number;
+  };
 }
 
 export const DEFAULT_BACKGROUND_SETTINGS: Readonly<BackgroundSettings> = {
   blur: 4,
   softness: 75,
+  gradient: {
+    enabled: false,
+    color: "#f3d9b1",
+    direction: "to bottom right",
+    opacity: 30,
+    range: 100,
+  },
 };
 
 export function validateBackgroundSettings(value: unknown): BackgroundSettings {
@@ -27,7 +54,79 @@ export function validateBackgroundSettings(value: unknown): BackgroundSettings {
       "背景设置无效：模糊须为 0–20 px 的整数，柔化须为 0–100% 的整数。",
     );
   }
-  return { blur: value.blur, softness: value.softness };
+  let gradient = "gradient" in value
+    ? value.gradient
+    : DEFAULT_BACKGROUND_SETTINGS.gradient;
+  if (
+    typeof gradient === "object" && gradient !== null &&
+    !("color" in gradient) && !("direction" in gradient) &&
+    "start" in gradient && "angle" in gradient &&
+    typeof gradient.angle === "number" &&
+    Number.isInteger(gradient.angle) && gradient.angle >= 0 &&
+    gradient.angle <= 360
+  ) {
+    gradient = {
+      ...gradient,
+      color: gradient.start,
+      direction: BACKGROUND_GRADIENT_DIRECTIONS[
+        Math.round(gradient.angle / 45) % 8
+      ].value,
+    };
+  }
+  if (
+    typeof gradient !== "object" || gradient === null ||
+    !("enabled" in gradient) || typeof gradient.enabled !== "boolean" ||
+    !("color" in gradient) || typeof gradient.color !== "string" ||
+    !/^#[0-9a-f]{6}$/iu.test(gradient.color) ||
+    !("direction" in gradient) ||
+    !("opacity" in gradient) || typeof gradient.opacity !== "number" ||
+    !Number.isInteger(gradient.opacity) || gradient.opacity < 0 ||
+    gradient.opacity > 100
+  ) {
+    throw new Error(
+      "渐变设置无效：请选择颜色和方向，强度须为 0–100% 的整数。",
+    );
+  }
+  const direction = BACKGROUND_GRADIENT_DIRECTIONS.find(
+    (option) => option.value === gradient.direction,
+  );
+  if (!direction) throw new Error("渐变设置无效：请选择列表中的方向。");
+  const range = "range" in gradient
+    ? gradient.range
+    : DEFAULT_BACKGROUND_SETTINGS.gradient.range;
+  if (
+    typeof range !== "number" || !Number.isInteger(range) ||
+    range < 10 || range > 100
+  ) {
+    throw new Error("渐变设置无效：渐变范围须为 10–100% 的整数。");
+  }
+  return {
+    blur: value.blur,
+    softness: value.softness,
+    gradient: {
+      enabled: gradient.enabled,
+      color: gradient.color,
+      direction: direction.value,
+      opacity: gradient.opacity,
+      range,
+    },
+  };
+}
+
+export function backgroundGradient(
+  gradient: BackgroundSettings["gradient"],
+): string {
+  const transparent = `${gradient.color}00`;
+  switch (gradient.direction) {
+    case "center-out":
+      return `radial-gradient(ellipse farthest-corner at center, ${gradient.color}, ${transparent} ${gradient.range}%)`;
+    case "outside-in":
+      return `radial-gradient(ellipse farthest-corner at center, ${transparent} ${
+        100 - gradient.range
+      }%, ${gradient.color})`;
+    default:
+      return `linear-gradient(${gradient.direction}, ${gradient.color}, ${transparent} ${gradient.range}%)`;
+  }
 }
 
 export interface PersonNameRange extends TextRange {

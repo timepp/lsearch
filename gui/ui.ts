@@ -10,6 +10,7 @@ import type {
   SearchResult,
 } from "./api.ts";
 import {
+  BACKGROUND_GRADIENT_DIRECTIONS,
   CLIENT_BOOK_LIMIT,
   DEFAULT_BACKGROUND_SETTINGS,
   formatPersonNames,
@@ -89,8 +90,8 @@ document.body.innerHTML = `
       <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
     </form>
     <div id="reading-area" class="reading-area">
-      <div id="reading-background" class="reading-background" aria-hidden="true" hidden>
-        <img id="reading-background-image" alt="" draggable="false">
+      <div id="reading-background" class="reading-background" aria-hidden="true">
+        <img id="reading-background-image" alt="" draggable="false" hidden>
       </div>
       <article id="page-text" class="page-text" aria-label="书籍正文">
         <div class="welcome"><span>书中有你想找的答案。</span><p>关键词检索 · 语义搜索 · 本地缓存阅读</p></div>
@@ -143,9 +144,34 @@ document.body.innerHTML = `
         <input id="background-softness" type="range" min="0" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.softness}">
         <output id="background-softness-value" for="background-softness">${DEFAULT_BACKGROUND_SETTINGS.softness}%</output>
       </label>
-      <p class="hint">图片保存在本机浏览器，重新打开后自动恢复。柔化通过浅色蒙层降低背景对比度，保持正文清晰。</p>
+      <label><input id="background-gradient-enabled" type="checkbox">渐变色调</label>
+      <label class="background-option">颜色
+        <input id="background-gradient-color" type="color" value="${DEFAULT_BACKGROUND_SETTINGS.gradient.color}">
+      </label>
+      <label class="background-option">方向
+        <select id="background-gradient-direction">
+          ${
+  BACKGROUND_GRADIENT_DIRECTIONS.map(({ value, label }) =>
+    `<option value="${value}"${
+      value === DEFAULT_BACKGROUND_SETTINGS.gradient.direction
+        ? " selected"
+        : ""
+    }>${label}</option>`
+  ).join("")
+}
+        </select>
+      </label>
+      <label class="background-option">强度
+        <input id="background-gradient-opacity" type="range" min="0" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.gradient.opacity}">
+        <output id="background-gradient-opacity-value" for="background-gradient-opacity">${DEFAULT_BACKGROUND_SETTINGS.gradient.opacity}%</output>
+      </label>
+      <label class="background-option">渐变范围
+        <input id="background-gradient-range" type="range" min="10" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.gradient.range}">
+        <output id="background-gradient-range-value" for="background-gradient-range">${DEFAULT_BACKGROUND_SETTINGS.gradient.range}%</output>
+      </label>
+      <p class="hint">图片和设置保存在本机浏览器，重新打开后自动恢复。柔化降低图片对比度；色调沿所选方向从颜色渐隐到透明，与纯色背景或图片混合。强度控制混合比例；渐变范围越小，着色越集中，过渡越快。</p>
       <div id="background-error" class="notice" role="status" aria-live="polite"></div>
-      <button id="background-clear" type="button">清除背景</button>
+      <button id="background-clear" type="button">清除图片</button>
     </form>
   </dialog>
   <div id="selection-toolbar" class="selection-toolbar" role="toolbar" aria-label="选中文字操作" hidden>
@@ -177,6 +203,26 @@ const backgroundDialog = element("background-dialog", HTMLDialogElement);
 const backgroundFile = element("background-file", HTMLInputElement);
 const backgroundBlur = element("background-blur", HTMLInputElement);
 const backgroundSoftness = element("background-softness", HTMLInputElement);
+const backgroundGradientEnabled = element(
+  "background-gradient-enabled",
+  HTMLInputElement,
+);
+const backgroundGradientColor = element(
+  "background-gradient-color",
+  HTMLInputElement,
+);
+const backgroundGradientDirection = element(
+  "background-gradient-direction",
+  HTMLSelectElement,
+);
+const backgroundGradientOpacity = element(
+  "background-gradient-opacity",
+  HTMLInputElement,
+);
+const backgroundGradientRange = element(
+  "background-gradient-range",
+  HTMLInputElement,
+);
 const backgroundError = element("background-error", HTMLDivElement);
 const backgroundClear = element("background-clear", HTMLButtonElement);
 const background = new ReadingBackground(
@@ -702,6 +748,26 @@ function syncBackgroundControls(): void {
     `${background.settings.blur} px`;
   element("background-softness-value", HTMLOutputElement).value =
     `${background.settings.softness}%`;
+  const gradient = background.settings.gradient;
+  backgroundGradientEnabled.checked = gradient.enabled;
+  backgroundGradientColor.value = gradient.color;
+  backgroundGradientDirection.value = gradient.direction;
+  backgroundGradientOpacity.value = String(gradient.opacity);
+  backgroundGradientRange.value = String(gradient.range);
+  element("background-gradient-opacity-value", HTMLOutputElement).value =
+    `${gradient.opacity}%`;
+  element("background-gradient-range-value", HTMLOutputElement).value =
+    `${gradient.range}%`;
+  for (
+    const input of [
+      backgroundGradientColor,
+      backgroundGradientDirection,
+      backgroundGradientOpacity,
+      backgroundGradientRange,
+    ]
+  ) {
+    input.disabled = !gradient.enabled;
+  }
 }
 element("background-button", HTMLButtonElement).onclick = () => {
   hideSelectionToolbar();
@@ -741,13 +807,31 @@ function applyBackgroundFilters(): void {
     background.setFilters({
       blur: backgroundBlur.valueAsNumber,
       softness: backgroundSoftness.valueAsNumber,
+      gradient: {
+        enabled: backgroundGradientEnabled.checked,
+        color: backgroundGradientColor.value,
+        direction: backgroundGradientDirection.value,
+        opacity: backgroundGradientOpacity.valueAsNumber,
+        range: backgroundGradientRange.valueAsNumber,
+      },
     });
   } finally {
     syncBackgroundControls();
   }
 }
-backgroundBlur.oninput = backgroundSoftness.oninput = () =>
-  void run(applyBackgroundFilters, backgroundError);
+for (
+  const input of [
+    backgroundBlur,
+    backgroundSoftness,
+    backgroundGradientEnabled,
+    backgroundGradientColor,
+    backgroundGradientDirection,
+    backgroundGradientOpacity,
+    backgroundGradientRange,
+  ]
+) {
+  input.oninput = () => void run(applyBackgroundFilters, backgroundError);
+}
 element("history-button", HTMLButtonElement).onclick = () =>
   void run(() => {
     const history = readSearchHistory();

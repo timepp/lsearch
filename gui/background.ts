@@ -1,4 +1,5 @@
 import {
+  backgroundGradient,
   type BackgroundSettings,
   DEFAULT_BACKGROUND_SETTINGS,
   validateBackgroundSettings,
@@ -79,13 +80,22 @@ export class ReadingBackground {
       "--reading-background-softness",
       String(settings.softness / 100),
     );
+    const gradient = settings.gradient;
+    this.layer.style.setProperty(
+      "--reading-background-gradient",
+      backgroundGradient(gradient),
+    );
+    this.layer.style.setProperty(
+      "--reading-background-gradient-opacity",
+      String(gradient.enabled ? gradient.opacity / 100 : 0),
+    );
   }
 
   private show(url: string): void {
     const previous = this.url;
     this.image.src = url;
     this.url = url;
-    this.layer.hidden = false;
+    this.image.hidden = false;
     if (previous) URL.revokeObjectURL(previous);
   }
 
@@ -127,7 +137,7 @@ export class ReadingBackground {
     }
   }
 
-  setFilters(settings: BackgroundSettings): void {
+  setFilters(settings: unknown): void {
     const validated = validateBackgroundSettings(settings);
     localStorage.setItem(settingsKey, JSON.stringify(validated));
     this.applyFilters(validated);
@@ -136,7 +146,7 @@ export class ReadingBackground {
   async clear(): Promise<void> {
     ++this.generation;
     await backgroundStore("readwrite", (store) => store.delete("current"));
-    this.layer.hidden = true;
+    this.image.hidden = true;
     this.image.removeAttribute("src");
     if (this.url) URL.revokeObjectURL(this.url);
     this.url = undefined;

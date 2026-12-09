@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import {
+  BACKGROUND_GRADIENT_DIRECTIONS,
+  backgroundGradient,
+  DEFAULT_BACKGROUND_SETTINGS,
   findBoundary,
   formatPersonNames,
   MAX_RENDER_CHARACTERS,
@@ -22,10 +25,12 @@ Deno.test("reading background validates blur and softness settings before persis
   assert.deepEqual(validateBackgroundSettings({ blur: 0, softness: 100 }), {
     blur: 0,
     softness: 100,
+    gradient: DEFAULT_BACKGROUND_SETTINGS.gradient,
   });
   assert.deepEqual(validateBackgroundSettings({ blur: 20, softness: 0 }), {
     blur: 20,
     softness: 0,
+    gradient: DEFAULT_BACKGROUND_SETTINGS.gradient,
   });
   for (
     const value of [
@@ -40,6 +45,155 @@ Deno.test("reading background validates blur and softness settings before persis
     ]
   ) {
     assert.throws(() => validateBackgroundSettings(value), /背景设置/u);
+  }
+});
+
+Deno.test("reading background validates custom gradients and preserves disabled settings", () => {
+  for (const enabled of [false, true]) {
+    for (const { value: direction } of BACKGROUND_GRADIENT_DIRECTIONS) {
+      for (const opacity of [0, 30, 100]) {
+        const settings = {
+          blur: 4,
+          softness: 75,
+          gradient: {
+            enabled,
+            color: "#Aa0011",
+            direction,
+            opacity,
+            range: 100,
+          },
+        };
+        assert.deepEqual(validateBackgroundSettings(settings), settings);
+      }
+    }
+  }
+  for (
+    const gradient of [
+      null,
+      {},
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, enabled: 1 },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, color: "red" },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, color: "#fff" },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, direction: "to middle" },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, direction: null },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, opacity: -1 },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, opacity: 101 },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, opacity: NaN },
+      { ...DEFAULT_BACKGROUND_SETTINGS.gradient, opacity: 0.5 },
+    ]
+  ) {
+    assert.throws(
+      () => validateBackgroundSettings({ blur: 4, softness: 75, gradient }),
+      /渐变设置/u,
+    );
+  }
+});
+
+Deno.test("reading background restores saved two-color settings as a single tint", () => {
+  const settings = validateBackgroundSettings({
+    blur: 4,
+    softness: 75,
+    gradient: {
+      enabled: true,
+      start: "#aabbcc",
+      end: "#ddeeff",
+      angle: 135,
+      opacity: 60,
+    },
+  });
+  assert.deepEqual(settings.gradient, {
+    enabled: true,
+    color: "#aabbcc",
+    direction: "to bottom right",
+    opacity: 60,
+    range: 100,
+  });
+});
+
+Deno.test("reading background fades one tint to transparency in all ten directions", () => {
+  const gradient = {
+    ...DEFAULT_BACKGROUND_SETTINGS.gradient,
+    color: "#123456",
+  };
+  const directions = [
+    "to top",
+    "to top right",
+    "to right",
+    "to bottom right",
+    "to bottom",
+    "to bottom left",
+    "to left",
+    "to top left",
+    "center-out",
+    "outside-in",
+  ] as const;
+  const actual = directions.map((direction) =>
+    backgroundGradient({ ...gradient, direction })
+  );
+  assert.deepEqual(actual, [
+    "linear-gradient(to top, #123456, #12345600 100%)",
+    "linear-gradient(to top right, #123456, #12345600 100%)",
+    "linear-gradient(to right, #123456, #12345600 100%)",
+    "linear-gradient(to bottom right, #123456, #12345600 100%)",
+    "linear-gradient(to bottom, #123456, #12345600 100%)",
+    "linear-gradient(to bottom left, #123456, #12345600 100%)",
+    "linear-gradient(to left, #123456, #12345600 100%)",
+    "linear-gradient(to top left, #123456, #12345600 100%)",
+    "radial-gradient(ellipse farthest-corner at center, #123456, #12345600 100%)",
+    "radial-gradient(ellipse farthest-corner at center, #12345600 0%, #123456)",
+  ]);
+});
+
+Deno.test("reading background defaults missing range and validates its bounds", () => {
+  const { range: _range, ...gradient } = DEFAULT_BACKGROUND_SETTINGS.gradient;
+  assert.equal(
+    validateBackgroundSettings({ blur: 4, softness: 75, gradient }).gradient
+      .range,
+    100,
+  );
+  for (const range of [10, 55, 100]) {
+    assert.equal(
+      validateBackgroundSettings({
+        blur: 4,
+        softness: 75,
+        gradient: { ...gradient, range },
+      }).gradient.range,
+      range,
+    );
+  }
+  for (const range of [9, 101, 10.5, NaN, Infinity, "50", null, undefined]) {
+    assert.throws(
+      () =>
+        validateBackgroundSettings({
+          blur: 4,
+          softness: 75,
+          gradient: { ...gradient, range },
+        }),
+      /渐变范围/u,
+    );
+  }
+});
+
+Deno.test("reading background confines the fade to the selected range from the colored side", () => {
+  for (const range of [10, 55, 100]) {
+    for (const { value: direction } of BACKGROUND_GRADIENT_DIRECTIONS) {
+      const gradient = {
+        ...DEFAULT_BACKGROUND_SETTINGS.gradient,
+        direction,
+        range,
+      };
+      const css = backgroundGradient(gradient);
+      if (direction === "outside-in") {
+        assert.equal(
+          css,
+          `radial-gradient(ellipse farthest-corner at center, #f3d9b100 ${
+            100 - range
+          }%, #f3d9b1)`,
+        );
+      } else {
+        assert.ok(css.endsWith(`#f3d9b100 ${range}%)`), css);
+      }
+    }
   }
 });
 
