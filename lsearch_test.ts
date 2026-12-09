@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   findOccurrences,
   lineStarts,
@@ -12,6 +13,64 @@ import {
   snippet,
 } from "./lsearch.ts";
 import type { Match, Occurrence } from "./lsearch.ts";
+import { openSEB } from "./seb.ts";
+
+Deno.test("real CLI entrypoint completes index, search, status and export module loading", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-entrypoint-" });
+  const run = async (...args: string[]) => {
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-read",
+        "--allow-write",
+        fileURLToPath(new URL("./lsearch.ts", import.meta.url)),
+        ...args,
+      ],
+      cwd: directory,
+      stdout: "piped",
+      stderr: "piped",
+      signal: AbortSignal.timeout(10_000),
+    }).output();
+    return {
+      code: result.code,
+      stdout: new TextDecoder().decode(result.stdout),
+      stderr: new TextDecoder().decode(result.stderr),
+    };
+  };
+  try {
+    Deno.writeTextFileSync(join(directory, "book.txt"), "今天出去");
+    for (
+      const args of [
+        ["index", "book.txt", "--db", "library.db"],
+        ["search", "今天", "--db", "library.db", "--json"],
+        ["status", "--db", "library.db"],
+        ["export", "--db", "library.db", "--out", "."],
+        ["search", "今天", "--in", "book.seb", "--json"],
+        ["status", "--in", "book.seb"],
+      ]
+    ) {
+      const result = await run(...args);
+      assert.equal(result.code, 0, `${args.join(" ")}\n${result.stderr}`);
+      if (args[0] === "search") {
+        assert.equal(JSON.parse(result.stdout).total, 1);
+      }
+    }
+    Deno.writeFileSync(join(directory, "invalid.txt"), new Uint8Array([0xff]));
+    const invalid = await run("index", "invalid.txt");
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.stderr, /^Error: .*encoded data/imu);
+    assert.doesNotMatch(
+      invalid.stderr,
+      /Top-level await promise never resolved/u,
+    );
+    assert.throws(
+      () => Deno.statSync(join(directory, "invalid.seb")),
+      Deno.errors.NotFound,
+    );
+  } finally {
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
 
 async function search(body: string, text: string): Promise<Match[]> {
   const directory = Deno.makeTempDirSync({ prefix: "lsearch-test-" });
@@ -55,15 +114,17 @@ Deno.test("verbose CLI logs executed search SQL and parameters only to stderr", 
   const errors: string[] = [];
   try {
     Deno.writeTextFileSync(source, "今天出去");
+    const database = join(directory, "library.db");
+    await main(["index", source, "--db", database], directory);
     console.log = (message: string) => output.push(message);
     console.error = (message: string) => errors.push(message);
-    await main([source, "今天 出去"], directory);
+    await main(["search", "今天 出去", "--db", database], directory);
     const normalOutput = [...output];
     assert.equal(errors.some((line) => line.startsWith("[SQL]")), false);
     for (
       const args of [
-        ["-v", source, "今天 出去"],
-        [source, "今天 出去", "-v"],
+        ["search", "-v", "--db", database, "今天 出去"],
+        ["search", "今天 出去", "--db", database, "-v"],
       ]
     ) {
       output.length = 0;
@@ -85,16 +146,94 @@ Deno.test("verbose CLI logs executed search SQL and parameters only to stderr", 
       );
     }
     errors.length = 0;
-    await main(["-v", source, "今天 今天|出去"], directory);
+    await main(["search", "-v", "--db", database, "今天 今天|出去"], directory);
     assert.equal(errors.filter((line) => line.startsWith("[SQL]")).length, 6);
     errors.length = 0;
-    await main(["-v", source, "明天"], directory);
+    await main(["search", "-v", "--db", database, "明天"], directory);
     const sql = errors.filter((line) => line.startsWith("[SQL]"));
     assert.equal(sql.length, 1);
     assert.match(sql[0], /SELECT 1 FROM postings/);
   } finally {
     console.log = log;
     console.error = error;
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
+
+Deno.test("CLI validates subcommands before writing and keeps cached JSON search, status and export read-only", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-commands-" });
+  const source = join(directory, "book.txt");
+  const database = join(directory, "library.db");
+  const destination = join(directory, "exported");
+  const log = console.log;
+  const output: string[] = [];
+  try {
+    Deno.writeTextFileSync(source, "😀甲\n今天出去");
+    for (
+      const args of [
+        [source, "今天"],
+        ["index"],
+        ["index", source, "--db", database, "--window", "3"],
+        ["search", "今天", "--db", database, "--out", destination],
+        ["status", "--db", database, "--json"],
+        ["export", "--db", database],
+        ["gui"],
+      ]
+    ) {
+      await assert.rejects(() => main(args, directory));
+      assert.throws(() => Deno.statSync(database), Deno.errors.NotFound);
+    }
+    console.log = (message: string) => output.push(message);
+    await main(["index", source, "--db", database], directory);
+    const before = Deno.readFileSync(database);
+    Deno.removeSync(source);
+    await main(
+      ["search", "今天", "--db", database, "--in", source, "--json"],
+      directory,
+    );
+    const response = JSON.parse(output.pop()!);
+    assert.equal(response.total, 1);
+    assert.equal(response.results.length, 1);
+    const result = response.results[0];
+    assert.equal(result.path, source);
+    assert.deepEqual(result.aliases, []);
+    assert.equal(result.start, 3);
+    assert.equal(result.end, 5);
+    assert.equal(result.line, 2);
+    assert.equal(result.column, 1);
+    assert.equal(result.excerpt, "😀甲\n今天出去");
+    assert.deepEqual(
+      result.ranges.map(({ start, end }: { start: number; end: number }) => ({
+        start,
+        end,
+      })),
+      [
+        { start: 3, end: 5 },
+      ],
+    );
+    await main(["status", "--db", database], directory);
+    assert.ok(output.some((line) => line === "Indexed files: 1"));
+    Deno.mkdirSync(destination);
+    await main(["export", "--db", database, "--out", destination], directory);
+    const exported = join(destination, "book.seb");
+    assert.equal(output.at(-1), exported);
+    const seb = openSEB(exported);
+    try {
+      assert.equal(
+        seb.prepare("SELECT body FROM content").get()?.body,
+        "😀甲\n今天出去",
+      );
+    } finally {
+      seb.close();
+    }
+    await assert.rejects(() =>
+      main(["export", "--db", database, "--out", destination], directory)
+    );
+    assert.deepEqual(Deno.readFileSync(database), before);
+    await main(["--help"], directory);
+    assert.match(output.at(-1)!, /Usage: lsearch <command>/u);
+  } finally {
+    console.log = log;
     Deno.removeSync(directory, { recursive: true });
   }
 });
@@ -334,26 +473,32 @@ Deno.test("CLI searches one file or all indexed content and identifies shared pa
     console.log = (message: string) => output.push(message);
     const status: string[] = [];
     console.error = (message: string) => status.push(message);
-    await main([a, "今天 出去"], directory);
+    const database = join(directory, "library.db");
+    await main(["index", a, "--db", database], directory);
+    await main(["index", b, "--db", database], directory);
     output.length = 0;
-    await main([b, "今天 出去"], directory);
-    assert.ok(output.some((line) => line === `${Deno.realPathSync(b)}:1:1`));
+    await main(["search", "今天 出去", "--db", database, "--in", b], directory);
+    assert.ok(output.some((line) => line === `${Deno.realPathSync(a)}:1:1`));
     assert.ok(
       output.some((line) =>
         line.startsWith("Shared content index with:") &&
-        line.includes(JSON.stringify(Deno.realPathSync(a)))
+        line.includes(JSON.stringify(Deno.realPathSync(b)))
       ),
     );
-    await main([c, "明天 回来"], directory);
+    await main(["index", c, "--db", database], directory);
     output.length = 0;
-    await main(["今天 出去"], directory);
+    await main(["search", "今天 出去", "--db", database], directory);
     assert.equal(output.at(-1), "1 matching windows.");
     output.length = 0;
     Deno.writeTextFileSync(c, "今天出去玩");
-    await main(["今天 出去"], directory);
+    await main(["search", "今天 出去", "--db", database], directory);
+    assert.equal(output.at(-1), "1 matching windows.");
+    await main(["index", "--db", database], directory);
+    output.length = 0;
+    await main(["search", "今天 出去", "--db", database], directory);
     assert.equal(output.at(-1), "2 matching windows.");
     output.length = 0;
-    await main([a, "玩"], directory);
+    await main(["search", "玩", "--db", database, "--in", a], directory);
     assert.deepEqual(output, ["No matches."]);
   } finally {
     console.log = log;
@@ -375,29 +520,34 @@ Deno.test("--db selects isolated databases using relative or absolute file paths
     Deno.writeTextFileSync(source, "今天出去");
     console.log = (message: string) => output.push(message);
     console.error = (message: string) => status.push(message);
-    await main(["--db", "my library.db", source, "今天 出去"], directory);
+    await main(["index", source, "--db", "my library.db"], directory);
+    output.length = 0;
+    await main(["search", "今天 出去", "--db", "my library.db"], directory);
     assert.equal(output.at(-1), "1 matching windows.");
-    assert.ok(status.includes(`Index: ${database}`));
     assert.equal(Deno.statSync(database).isFile, true);
     assert.throws(
       () => Deno.statSync(join(directory, "lsearch.index")),
       Deno.errors.NotFound,
     );
     output.length = 0;
-    await main(["--db", otherDatabase, "今天 出去"], directory);
+    await main(["index", "--db", otherDatabase], directory);
+    output.length = 0;
+    await main(["search", "今天 出去", "--db", otherDatabase], directory);
     assert.deepEqual(output, ["No matches."]);
     output.length = 0;
-    await main(["今天 出去", "--db=my library.db"], directory);
+    await main(["search", "今天 出去", "--db=my library.db"], directory);
     assert.equal(output.at(-1), "1 matching windows.");
     output.length = 0;
     Deno.writeTextFileSync(source, "明天回来");
-    await main(["--db", database, "明天 回来"], directory);
+    await main(["index", source, "--db", database], directory);
+    output.length = 0;
+    await main(["search", "明天 回来", "--db", database], directory);
     assert.equal(output.at(-1), "1 matching windows.");
     output.length = 0;
-    await main(["今天 出去"], directory);
+    await main(["search", "今天 出去", "--db", otherDatabase], directory);
     assert.deepEqual(output, ["No matches."]);
     await assert.rejects(
-      () => main(["--db", "", "今天"], directory),
+      () => main(["search", "今天", "--db", ""], directory),
       /--db must contain/u,
     );
   } finally {
@@ -413,16 +563,16 @@ Deno.test("status reports an empty database and preserves missing or invalid dat
   const output: string[] = [];
   try {
     const database = join(directory, "lsearch.index");
-    await assert.rejects(() => main([], directory));
+    await assert.rejects(() => main(["status", "--db", database], directory));
     assert.throws(() => Deno.statSync(database), Deno.errors.NotFound);
     Deno.writeTextFileSync(database, "unrelated file");
-    await assert.rejects(() => main([], directory));
+    await assert.rejects(() => main(["status", "--db", database], directory));
     assert.equal(Deno.readTextFileSync(database), "unrelated file");
     Deno.removeSync(database);
     const index = await openIndex(undefined, database);
     index.db.close();
     console.log = (message: string) => output.push(message);
-    await main([], directory);
+    await main(["status", "--db", database], directory);
     for (
       const line of [
         "Indexed files: 0",

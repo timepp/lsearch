@@ -1,7 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { createSemanticSchema, semanticSearch } from "./semantic.ts";
+import { fileURLToPath } from "node:url";
+import { createLibrary, searchLibrary } from "./library.ts";
+import { exportSEB, indexSEB } from "./seb.ts";
+import { buildSemanticIndex, createSemanticSchema } from "./semantic.ts";
 import { logSql } from "./sql.ts";
 
 const APPLICATION_ID = 0x4c535243;
@@ -328,14 +331,8 @@ export async function openIndex(
       : [requestedPath];
     const updates: { path: string; sha256: string; body: string }[] = [];
     for (const sourcePath of paths) {
-      let bytes: Uint8Array<ArrayBuffer>;
       try {
-        if (!Deno.statSync(sourcePath).isFile) {
-          throw new Error(
-            `Input must be a regular UTF-8 text file: ${sourcePath}`,
-          );
-        }
-        bytes = await Deno.readFile(sourcePath);
+        updates.push(await readSourceFile(sourcePath));
       } catch (error) {
         if (filename === undefined && error instanceof Deno.errors.NotFound) {
           console.error(
@@ -345,13 +342,6 @@ export async function openIndex(
         }
         throw error;
       }
-      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-      updates.push({
-        path: sourcePath,
-        sha256: Array.from(hash, (byte) => byte.toString(16).padStart(2, "0"))
-          .join(""),
-        body: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      });
     }
     const built = new Set<number>();
     db.exec("BEGIN IMMEDIATE");
@@ -413,6 +403,21 @@ export async function openIndex(
     db.close();
     throw error;
   }
+}
+
+export async function readSourceFile(path: string) {
+  if (!Deno.statSync(path).isFile) {
+    throw new Error(`Input must be a regular UTF-8 text file: ${path}`);
+  }
+  const bytes = await Deno.readFile(path);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return {
+    path,
+    sha256: Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(
+      "",
+    ),
+    body: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+  };
 }
 
 export function findTextOccurrences(body: string, query: Query): Occurrence[] {
@@ -650,60 +655,55 @@ export async function main(
       window: { type: "string" },
       "top-k": { type: "string" },
       db: { type: "string" },
+      in: { type: "string" },
+      out: { type: "string" },
+      json: { type: "boolean" },
     },
     allowPositionals: true,
   });
-  const usage =
-    'Usage: deno run -A lsearch.ts [-v] [--db <path>] [--semantic [--window N] [--top-k K]] [<file>] ["<query>"]';
-  if (values.help && positionals.length === 0) {
+  const usage = `Usage: lsearch <command> [options]
+  index <file> [--window N]              Build/update adjacent <name>.seb, including semantic vectors
+  index [<file>] --db <path> [--semantic] [--window N]
+                                       Build/update a shared database
+  search "<query>" [--in <book.seb|directory> | --db <path>]
+                   [--semantic [--window N] [--top-k K]] [--json] [-v]
+  search "<query>" --db <path> --in <source-file>
+  status [--in <book.seb|directory> | --db <path>] [-v]
+  export --db <path> --out <directory>
+  gui <book.seb|directory|database>
+
+Search and status default to .seb files in the current directory.
+Search reads existing content and indexes. Use index to refresh or build them.
+--window defaults to 1; semantic search --top-k defaults to 5.
+index without --db always builds semantic vectors; with --db, add --semantic.
+-v, --verbose prints search/index SQL or per-file status details.
+Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 characters.`;
+  if (values.help || args.length === 0) {
     console.log(usage);
-    console.log('Examples: "今天 出去", "今天 出去|回来"');
-    console.log("Omit <file> to refresh and search all registered files.");
-    console.log("Omit <query> to show read-only database status.");
-    console.log(
-      "-v, --verbose: Print search SQL, or include per-file status details.",
-    );
-    console.log("--db <path>: Database file (default ./lsearch.index).");
-    console.log(
-      "--semantic: Search by meaning with local qwen3-embedding:0.6b.",
-    );
-    console.log("--window N: Adjacent semantic chunks (default 1).");
-    console.log(
-      "--top-k K: Semantic results across all searched content (default 5).",
-    );
-    console.log(
-      "Whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 characters.",
-    );
     return;
   }
-  if (
-    positionals.length > 2 || values.help
-  ) {
-    throw new Error(usage);
-  }
-  if (values.db !== undefined && !values.db.trim()) {
-    throw new Error("--db must contain a database file path.");
-  }
-  const database = resolve(directory, values.db ?? "lsearch.index");
-  if (positionals.length === 0) {
-    const db = openDatabase(database, true);
-    try {
-      printStatus(db, database, values.verbose === true);
-    } finally {
-      db.close();
+  const [command, ...inputs] = positionals;
+  const allowed: Record<string, readonly string[]> = {
+    index: ["db", "semantic", "window", "verbose"],
+    search: ["db", "in", "semantic", "window", "top-k", "json", "verbose"],
+    status: ["db", "in", "verbose"],
+    export: ["db", "out"],
+    gui: [],
+  };
+  if (!Object.hasOwn(allowed, command ?? "")) throw new Error(usage);
+  for (const [name, value] of Object.entries(values)) {
+    if (value !== undefined && !allowed[command].includes(name)) {
+      throw new Error(`--${name} is not valid for ${command}.`);
     }
-    return;
   }
-  if (
-    !values.semantic &&
-    (values.window !== undefined || values["top-k"] !== undefined)
-  ) {
-    throw new Error("--window and --top-k require --semantic.");
+  for (const name of ["db", "in", "out"] as const) {
+    if (values[name] !== undefined && !values[name].trim()) {
+      throw new Error(`--${name} must contain a path.`);
+    }
   }
-  const filename = positionals.length === 2 ? positionals[0] : undefined;
-  const queryText = positionals[positionals.length - 1];
-  if (!queryText.trim()) throw new Error("Query must contain text.");
-  const query = values.semantic ? undefined : parseQuery(queryText);
+  const database = values.db === undefined
+    ? undefined
+    : resolve(directory, values.db);
   const window = Number(values.window ?? 1);
   const topK = Number(values["top-k"] ?? 5);
   if (
@@ -712,65 +712,212 @@ export async function main(
   ) {
     throw new Error("--window and --top-k must be positive safe integers.");
   }
-  const index = await openIndex(filename, database);
-  try {
-    console.error(`Index: ${index.path}`);
-    let total = 0;
-    const color = Deno.stdout.isTerminal() && !Deno.noColor;
-    const printAliases = (source: IndexedSource): void => {
-      if (source.aliases.length) {
+  if (command === "index") {
+    if (inputs.length > 1 || (!database && inputs.length !== 1)) {
+      throw new Error(usage);
+    }
+    if (database && !values.semantic && values.window !== undefined) {
+      throw new Error(
+        "--window requires --semantic when indexing a shared database.",
+      );
+    }
+    const filename = inputs[0] === undefined
+      ? undefined
+      : resolve(directory, inputs[0]);
+    if (!database) {
+      console.log(await indexSEB(filename!, window, values.verbose));
+    } else {
+      if (filename && Deno.realPathSync(filename) === database) {
+        throw new Error("Source file and database must be different paths.");
+      }
+      const index = await openIndex(filename, database);
+      try {
+        if (values.semantic) {
+          await buildSemanticIndex(index, { window, verbose: values.verbose });
+        }
+        for (const source of index.sources) {
+          console.error(
+            `Content index ${
+              source.reused ? "reused" : "built"
+            }: ${source.path}`,
+          );
+        }
+      } finally {
+        index.db.close();
+      }
+      console.log(database);
+    }
+    return;
+  }
+  if (command === "export") {
+    if (inputs.length || !database || values.out === undefined) {
+      throw new Error(usage);
+    }
+    for (const path of exportSEB(database, resolve(directory, values.out))) {
+      console.log(path);
+    }
+    return;
+  }
+  if (command === "gui") {
+    if (inputs.length !== 1 || !inputs[0].trim()) throw new Error(usage);
+    const status = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "-A",
+        "--config",
+        fileURLToPath(new URL("./gui/deno.json", import.meta.url)),
+        fileURLToPath(new URL("./gui/main.ts", import.meta.url)),
+        resolve(directory, inputs[0]),
+      ],
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    }).spawn().status;
+    if (!status.success) {
+      throw new Error(`GUI exited with code ${status.code}.`);
+    }
+    return;
+  }
+  if (command === "status") {
+    if (inputs.length || (database && values.in !== undefined)) {
+      throw new Error(usage);
+    }
+    const input = database ?? resolve(directory, values.in ?? ".");
+    if (
+      !Deno.statSync(input).isDirectory && !input.toLowerCase().endsWith(".seb")
+    ) {
+      const db = openDatabase(input, true);
+      try {
+        printStatus(db, input, values.verbose === true);
+      } finally {
+        db.close();
+      }
+    } else {
+      const library = createLibrary(input);
+      console.log(`Library: ${input}`);
+      console.log(`Unique contents: ${library.books().length}`);
+      console.log(
+        `Characters (unique contents): ${
+          library.books().reduce((sum, book) => sum + book.characters, 0)
+        }`,
+      );
+      for (const book of library.books()) {
+        const db = library.open(book);
+        try {
+          const profiles = db.prepare(
+            "SELECT profile, chunk_count FROM semantic_index WHERE content_id = ?",
+          ).all(book.contentId);
+          console.log(`Book: ${JSON.stringify(book.path)}`);
+          console.log(`  Semantic configurations: ${profiles.length}`);
+          console.log(
+            `  Semantic passages: ${
+              profiles.reduce((sum, row) => sum + Number(row.chunk_count), 0)
+            }`,
+          );
+          if (values.verbose) {
+            console.log(`  SHA-256: ${book.sha256}`);
+            console.log(`  Characters: ${book.characters}`);
+            for (const row of profiles) {
+              console.log(`  Semantic profile: ${row.profile}`);
+            }
+          }
+        } finally {
+          db.close();
+        }
+      }
+    }
+    return;
+  }
+  if (inputs.length !== 1 || !inputs[0].trim()) throw new Error(usage);
+  if (
+    !values.semantic &&
+    (values.window !== undefined || values["top-k"] !== undefined)
+  ) {
+    throw new Error("--window and --top-k require --semantic.");
+  }
+  const library = createLibrary(
+    database ?? resolve(directory, values.in ?? "."),
+  );
+  let contentId: number | undefined;
+  if (database && values.in !== undefined) {
+    const path = resolve(directory, values.in);
+    const book = library.books().find((book) =>
+      [book.path, ...book.aliases].some((alias) =>
+        Deno.build.os === "windows"
+          ? alias.toLowerCase() === path.toLowerCase()
+          : alias === path
+      )
+    );
+    if (!book) throw new Error(`Source is missing from this database: ${path}`);
+    contentId = book.id;
+  }
+  const matches = await searchLibrary(library, {
+    query: inputs[0],
+    mode: values.semantic ? "semantic" : "keyword",
+    window,
+    topK,
+    contentId,
+    verbose: values.verbose,
+  });
+  const color = Deno.stdout.isTerminal() && !Deno.noColor;
+  const text = new Map<number, { characters: string[]; starts: number[] }>();
+  const results = matches.map((match) => {
+    const { source } = match;
+    let prepared = text.get(source.id);
+    if (!prepared) {
+      const characters = Array.from(source.body);
+      prepared = { characters, starts: lineStarts(characters) };
+      text.set(source.id, prepared);
+    }
+    const { line, column } = location(prepared.starts, match.start);
+    return {
+      path: source.path,
+      aliases: source.aliases,
+      line,
+      column,
+      start: match.start,
+      end: match.end,
+      score: match.score,
+      ranges: match.occurrences ?? [{ start: match.start, end: match.end }],
+      excerpt: prepared.characters.slice(
+        Math.max(0, match.start - 30),
+        match.end + 30,
+      ).join(""),
+      display: snippet(prepared.characters, match, color),
+    };
+  });
+  if (values.json) {
+    console.log(
+      JSON.stringify({
+        total: results.length,
+        results: results.map(({ display: _display, ...result }) => result),
+      }),
+    );
+  } else {
+    for (const result of results) {
+      if (result.aliases.length) {
         console.log(
           `Shared content index with: ${
-            source.aliases.map((path) => JSON.stringify(path)).join(", ")
+            result.aliases.map((path) => JSON.stringify(path)).join(", ")
           }`,
         );
       }
-    };
-    if (query === undefined) {
-      const matches = await semanticSearch(index, queryText, {
-        window,
-        topK,
-        verbose: values.verbose,
-      });
-      for (const match of matches) {
-        const { source } = match;
-        const characters = Array.from(source.body);
-        const { line, column } = location(lineStarts(characters), match.start);
-        printAliases(source);
-        console.log(
-          `${source.path}:${line}:${column} (similarity=${
-            match.score.toFixed(4)
-          })`,
-        );
-        console.log(snippet(characters, match, color));
-      }
       console.log(
-        matches.length ? `${matches.length} semantic matches.` : "No matches.",
+        `${result.path}:${result.line}:${result.column}${
+          result.score === undefined
+            ? ""
+            : ` (similarity=${result.score.toFixed(4)})`
+        }`,
       );
-      return;
+      console.log(result.display);
     }
-    for (const source of index.sources) {
-      console.error(
-        `Content index ${source.reused ? "reused" : "built"}: ${source.path}`,
-      );
-      const matches = nearbyMatches(
-        findOccurrences(index.db, query, source.id, values.verbose),
-        query.length,
-      );
-      if (!matches.length) continue;
-      printAliases(source);
-      const characters = Array.from(source.body);
-      const starts = lineStarts(characters);
-      for (const match of matches) {
-        const { line, column } = location(starts, match.start);
-        console.log(`${source.path}:${line}:${column}`);
-        console.log(snippet(characters, match, color));
-      }
-      total += matches.length;
-    }
-    console.log(total ? `${total} matching windows.` : "No matches.");
-  } finally {
-    index.db.close();
+    console.log(
+      matches.length
+        ? `${matches.length} ${
+          values.semantic ? "semantic matches" : "matching windows"
+        }.`
+        : "No matches.",
+    );
   }
 }
 

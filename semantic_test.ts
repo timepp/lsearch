@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { findOccurrences, main, openIndex, parseQuery } from "./lsearch.ts";
 import { semanticSearch, semanticWindows } from "./semantic.ts";
+import { openSEB, readSEBMetadata } from "./seb.ts";
 
 function fakeOllama() {
   const original = globalThis.fetch;
@@ -47,6 +48,140 @@ function fakeOllama() {
     },
   };
 }
+
+Deno.test("index creates adjacent SEB files and incrementally reuses or replaces semantic caches", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-index-seb-" });
+  const mock = fakeOllama();
+  const source = join(directory, "book.txt");
+  const output = join(directory, "book.seb");
+  try {
+    const body = "书😀名\n" + "正文。".repeat(450);
+    Deno.writeTextFileSync(source, body);
+    await main(["index", source], directory);
+    assert.equal(mock.requests.length, 1);
+    assert.ok(
+      mock.requests.flat().every((text) => !text.startsWith("Instruct:")),
+    );
+    const read = () => {
+      const db = openSEB(output);
+      try {
+        return {
+          text: db.prepare("SELECT body FROM content").get()?.body,
+          metadata: readSEBMetadata(db),
+          profiles: db.prepare("SELECT profile FROM semantic_index").all(),
+          passages: db.prepare("SELECT count(*) AS count FROM semantic_chunk")
+            .get()?.count,
+        };
+      } finally {
+        db.close();
+      }
+    };
+    assert.equal(read().text, body);
+    assert.equal(read().metadata.characters, Array.from(body).length);
+    assert.equal(read().passages, semanticWindows(body, 1).length);
+    const unchanged = Deno.readFileSync(output);
+    const oldTime = new Date("2001-01-01T00:00:00Z");
+    Deno.utimeSync(output, oldTime, oldTime);
+    await main(["index", source], directory);
+    assert.equal(mock.requests.length, 1);
+    assert.deepEqual(Deno.readFileSync(output), unchanged);
+    assert.equal(Deno.statSync(output).mtime?.getTime(), oldTime.getTime());
+    await main(["index", source, "--window", "2"], directory);
+    assert.equal(mock.requests.length, 2);
+    assert.equal(read().profiles.length, 2);
+    mock.state.digest = "updated-model";
+    await main(["index", source, "--window", "2"], directory);
+    assert.equal(mock.requests.length, 3);
+    assert.equal(read().profiles.length, 3);
+    Deno.writeTextFileSync(source, "新😀正文。");
+    await main(["index", source], directory);
+    assert.equal(read().text, "新😀正文。");
+    assert.equal(read().profiles.length, 1);
+    const beforeFailure = Deno.readFileSync(output);
+    Deno.writeTextFileSync(source, "另一次修改。");
+    mock.state.failAt = mock.requests.length + 1;
+    await assert.rejects(() => main(["index", source], directory), /503/u);
+    assert.deepEqual(Deno.readFileSync(output), beforeFailure);
+    assert.equal(
+      Array.from(Deno.readDirSync(directory)).some((entry) =>
+        entry.name.startsWith(".lsearch-")
+      ),
+      false,
+    );
+    Deno.writeFileSync(source, new Uint8Array([0xff]));
+    await assert.rejects(() => main(["index", source], directory));
+    assert.deepEqual(Deno.readFileSync(output), beforeFailure);
+    Deno.writeTextFileSync(output, "foreign file");
+    Deno.writeTextFileSync(source, body);
+    await assert.rejects(() => main(["index", source], directory));
+    assert.equal(Deno.readTextFileSync(output), "foreign file");
+  } finally {
+    mock.restore();
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
+
+Deno.test("CLI searches SEB directories read-only with one query embedding and global JSON Top K", async () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-cli-library-" });
+  const mock = fakeOllama();
+  const log = console.log;
+  const output: string[] = [];
+  try {
+    for (
+      const [name, body] of [["a", "score:1\n今天😀出去"], [
+        "b",
+        "score:8\n今天😀回来",
+      ], ["empty", ""]]
+    ) {
+      const source = join(directory, `${name}.txt`);
+      Deno.writeTextFileSync(source, body);
+      await main(["index", source], directory);
+      Deno.removeSync(source);
+    }
+    const before = Deno.readFileSync(join(directory, "a.seb"));
+    mock.requests.length = 0;
+    console.log = (message: string) => output.push(message);
+    await main([
+      "search",
+      "scene",
+      "--in",
+      directory,
+      "--semantic",
+      "--top-k",
+      "1",
+      "--json",
+    ], directory);
+    const response = JSON.parse(output.pop()!);
+    assert.equal(response.total, 1);
+    assert.equal(response.results[0].path, join(directory, "b.seb"));
+    assert.equal(mock.requests.length, 1);
+    assert.ok(mock.requests[0][0].endsWith("Query: scene"));
+    globalThis.fetch = () =>
+      Promise.reject(new Error("Keyword search or status called Ollama."));
+    await main(["search", "今天", "--json"], directory);
+    const keyword = JSON.parse(output.pop()!);
+    assert.equal(keyword.total, 2);
+    assert.equal(keyword.results[0].line, 2);
+    assert.equal(keyword.results[0].column, 1);
+    await main(["search", "今天", "--in", "a.seb"], directory);
+    assert.equal(output.at(-1), "1 matching windows.");
+    await main(["status", "--in", directory, "-v"], directory);
+    assert.ok(output.some((line) => line === "Unique contents: 3"));
+    assert.deepEqual(Deno.readFileSync(join(directory, "a.seb")), before);
+    await assert.rejects(() => main(["今天"], directory), /Usage/u);
+    await assert.rejects(() =>
+      main(["search", "今天", "--db", "missing.db"], directory)
+    );
+    assert.throws(
+      () => Deno.statSync(join(directory, "missing.db")),
+      Deno.errors.NotFound,
+    );
+  } finally {
+    console.log = log;
+    mock.restore();
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
 
 Deno.test("semantic windows preserve Unicode offsets, bounded chunks and adjacent unions", () => {
   const body = "\u{1f600}".repeat(1700);
@@ -150,7 +285,7 @@ Deno.test("version 2 migration preserves books and vector caches follow content 
     `);
     old.db.close();
     const beforeStatus = Deno.readFileSync(old.path);
-    await main([], directory);
+    await main(["status", "--db", old.path], directory);
     assert.deepEqual(Deno.readFileSync(old.path), beforeStatus);
     const migrated = await openIndex(a, join(directory, "lsearch.index"));
     try {
@@ -302,7 +437,7 @@ Deno.test("status counts unique stored text and semantic profiles with verbose d
     globalThis.fetch = () => Promise.reject(new Error("Status called Ollama."));
     console.log = (message: string) => output.push(message);
     console.error = (message: string) => errors.push(message);
-    await main(["--db", "library.db"], directory);
+    await main(["status", "--db", "library.db"], directory);
     for (
       const line of [
         "Indexed files: 3",
@@ -325,7 +460,7 @@ Deno.test("status counts unique stored text and semantic profiles with verbose d
     );
     assert.equal(output.some((line) => line.startsWith("File:")), false);
     output.length = 0;
-    await main(["--db", database, "-v"], directory);
+    await main(["status", "--db", database, "-v"], directory);
     assert.deepEqual(
       output.filter((line) => line.startsWith("File:")),
       files.map((path) => `File: ${JSON.stringify(path)}`),
@@ -372,6 +507,20 @@ Deno.test("semantic CLI supports three-chunk windows, literal queries, scores an
     console.log = (message: string) => output.push(message);
     console.error = (message: string) => errors.push(message);
     await main([
+      "index",
+      source,
+      "--db",
+      "semantic library.db",
+      "--semantic",
+      "--window",
+      "3",
+      "-v",
+    ], directory);
+    assert.deepEqual(mock.requests, [["a".repeat(1300), "a".repeat(1300)]]);
+    output.length = 0;
+    await main([
+      "search",
+      "scene|",
       "--db",
       "semantic library.db",
       "--semantic",
@@ -380,8 +529,6 @@ Deno.test("semantic CLI supports three-chunk windows, literal queries, scores an
       "--top-k",
       "1",
       "-v",
-      source,
-      "scene|",
     ], directory);
     assert.equal(
       Deno.statSync(join(directory, "semantic library.db")).isFile,
@@ -408,9 +555,9 @@ Deno.test("semantic CLI supports three-chunk windows, literal queries, scores an
     );
     for (
       const args of [
-        ["--window", "3", source, "scene"],
-        ["--semantic", "--top-k", "0", source, "scene"],
-        ["--semantic", "--window", "1.5", source, "scene"],
+        ["search", "--window", "3", "scene"],
+        ["search", "--semantic", "--top-k", "0", "scene"],
+        ["search", "--semantic", "--window", "1.5", "scene"],
       ]
     ) {
       await assert.rejects(() => main(args, directory), /require|positive/u);

@@ -1,20 +1,6 @@
 import { Buffer } from "node:buffer";
-import {
-  findOccurrences,
-  findTextOccurrences,
-  type Index,
-  type IndexedSource,
-  nearbyMatches,
-  parseQuery,
-  type TextRange,
-} from "../lsearch.ts";
-import {
-  compareSemanticMatches,
-  prepareSemanticQuery,
-  type SemanticQuery,
-  semanticSearch,
-} from "../semantic.ts";
-import { createLibrary, type StoredBook } from "./library.ts";
+import { type Index, type TextRange } from "../lsearch.ts";
+import { createLibrary, searchLibrary, type StoredBook } from "../library.ts";
 import {
   CLIENT_BOOK_LIMIT,
   PAGE_SIZE,
@@ -219,86 +205,8 @@ export function createAPI(database: string) {
         positiveInteger(options.window, "--window");
         positiveInteger(options.topK, "--top-k");
       }
-      const selected = options.contentId === undefined
-        ? library.books()
-        : [library.book(options.contentId)];
       const opened = performance.now();
-      const matches: (TextRange & {
-        source: IndexedSource & { title: string };
-        occurrences?: TextRange[];
-        score?: number;
-      })[] = [];
-      let preparedQuery: SemanticQuery | undefined;
-      const query = options.mode === "quote"
-        ? [[options.query]]
-        : options.mode === "keyword"
-        ? parseQuery(options.query)
-        : undefined;
-      for (const stored of selected) {
-        const db = library.open(stored);
-        try {
-          const book = content(db, stored);
-          if (book.sha256 !== stored.sha256) {
-            throw new Error("书籍内容已更新，请刷新书库后重新搜索。");
-          }
-          const source = {
-            id: stored.id,
-            title: stored.title,
-            path: stored.path,
-            aliases: stored.aliases,
-            sha256: book.sha256,
-            body: book.text,
-            reused: true,
-          };
-          if (options.mode === "semantic") {
-            if (!source.body.trim()) continue;
-            preparedQuery ??= await prepareSemanticQuery(
-              options.query,
-              options.window,
-              true,
-            );
-            matches.push(
-              ...(await semanticSearch(
-                {
-                  db,
-                  path: stored.database,
-                  sources: [{ ...source, id: stored.contentId }],
-                },
-                options.query,
-                {
-                  window: options.window,
-                  topK: options.topK,
-                  cachedOnly: true,
-                  preparedQuery,
-                },
-              )).map((match) => ({ ...match, source })),
-            );
-          } else if (query) {
-            matches.push(
-              ...nearbyMatches(
-                stored.seb
-                  ? findTextOccurrences(source.body, query)
-                  : findOccurrences(db, query, stored.contentId),
-                query.length,
-              ).map((match) => ({ ...match, source })),
-            );
-          }
-        } finally {
-          db.close();
-        }
-      }
-      if (options.mode === "semantic") {
-        matches.sort((a, b) => {
-          if (a.score === undefined || b.score === undefined) {
-            throw new Error("Semantic results must include similarity scores.");
-          }
-          return compareSemanticMatches(
-            { ...b, score: b.score },
-            { ...a, score: a.score },
-          );
-        });
-        matches.splice(options.topK);
-      }
+      const matches = await searchLibrary(library, options);
       const searched = performance.now();
       const pageMatches = matches.slice(
         options.offset,

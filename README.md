@@ -8,38 +8,54 @@ DUI 图形阅读器。依赖 Deno 2.9.8 或兼容 `DatabaseSync`、FTS5 的较�
 ## 使用
 
 ```powershell
-deno run -A lsearch.ts "D:\books\novel.txt" "今天 出去"
-deno run -A lsearch.ts "D:\books\novel.txt" "今天 出去|回来"
-deno run -A lsearch.ts -v "D:\books\novel.txt" "今天 出去"
-deno run -A lsearch.ts "今天 出去"
-deno run -A lsearch.ts --db "D:\books\library.db" "D:\books\novel.txt" "今天 出去"
-deno run -A lsearch.ts --db "D:\books\library.db" --semantic "争吵后独自出门散心"
+deno task lsearch index "D:\books\novel.txt"
+deno task lsearch search "今天 出去|回来" --in "D:\books\novel.seb"
+deno task lsearch search "争吵后独自出门散心" --in "D:\books" --semantic
+deno task lsearch status --in "D:\books"
+deno task lsearch gui "D:\books"
 ```
+
+CLI 使用 `index`、`search`、`status`、`export`、`gui` 五个子命令。
+`deno task lsearch --help` 显示完整语法；也可使用 `deno run -A lsearch.ts`
+作为入口。 Windows 下的 `col.bat` 通过 PATH 中的 `dr.bat`
+启动，直接转发子命令和参数。 输入文本使用 UTF-8，相对路径以当前运行目录为基准。
+
+### 建立和更新索引
+
+`index <文件>` 默认在源文件旁生成同名 `.seb`，同时保存正文和语义向量。 例如
+`novel.txt` 生成 `novel.seb`；首次构建需要 Ollama 和嵌入模型。
+再次运行时比较原文 SHA-256、模型 digest、窗口及分块配置：内容和配置相同则复用，
+内容变化则更新正文与向量；配置变化时为相同正文补充对应配置。
+新文件在同目录临时位置完整构建后替换，构建失败时保留已有电子书。
+
+使用 `--db` 可维护共享数据库：
+
+```powershell
+deno task lsearch index "D:\books\novel.txt" --db "D:\books\library.db"
+deno task lsearch index "D:\books\novel.txt" --db "D:\books\library.db" --semantic
+deno task lsearch index --db "D:\books\library.db" --semantic --window 3
+deno task lsearch search "今天 出去" --db "D:\books\library.db"
+deno task lsearch search "今天" --db "D:\books\library.db" --in "D:\books\novel.txt"
+```
+
+共享数据库的 `index` 默认建立关键词索引，`--semantic` 同时建立语义向量。
+提供文件时登记或更新该文件；省略文件时刷新所有已登记文件。 内容按 SHA-256
+共享原文、倒排索引和向量；缺失源文件会提示并保留已有缓存。
+数据库在索引构建时按需创建，父目录需已存在。
+共享库的结构升级通过事务完成，原文、文件路径和关键词索引保持可用。
+
+### 查询范围与输出
+
+`search` 与 `status` 以只读方式使用已有缓存。 `--in` 选择一本 `.seb` 或包含
+`.seb` 的目录，默认选择当前目录，读取直接子文件。 `--db` 选择已有共享数据库；与
+`--in <源文件>` 组合时按登记路径筛选书籍。 源文本修改后执行 `index`
+更新；查询可独立使用已缓存的正文。
+同内容的多个路径合并为一组结果，并列出共享路径。
 
 添加 `-v`（或 `--verbose`）会将搜索阶段实际执行的 SQL
 语句及绑定参数按执行顺序写入标准错误。
 日志包括全文筛选、临时词汇表创建、字符位置查询和语义缓存读写。向量绑定参数显示为
 BLOB 字节数；索引建立与缓存检查同时输出进度。
-
-Windows 下可运行 `lsearch.bat "今天 出去"`，通过 PATH 中的 `dr.bat`
-启动检索，使用 `%OneDriveConsumer%\fun\novel\col.db`，并转发全部命令行参数。
-
-输入文件使用 UTF-8。数据库默认使用**当前运行目录**的 `lsearch.index`。
-`--db <路径>` 可为关键词和语义搜索指定数据库文件；相对路径以当前运行目录为基准。
-搜索时数据库文件按需自动创建，父目录需已存在。省略源文件名时搜索所选数据库中登记的文件。
-每个数据库独立保存原文、文件登记、关键词索引和语义缓存。
-
-数据库按源文件真实路径登记文件，按内容 SHA-256 共享原文和倒排索引。
-
-- 指定文件名：检查并登记该文件，只搜索该文件的内容。
-- 省略文件名：检查所有已登记文件，然后搜索库中的所有内容；相同内容输出一组结果，并列出共享路径。
-- 每次搜索前读取相关源文件并计算 SHA-256，内容变化时通过 SQLite
-  事务更新该文件的内容关联和倒排索引。其他文件的索引保持可用。
-- 不同路径的文件内容相同时复用一份索引。指定文件搜索仍显示输入文件的真实路径，并在结果中注明共享索引的其他路径。
-- 全库搜索遇到已删除的源文件时，提示并继续搜索已保存的内容；文件恢复后自动检查更新。
-  指定文件搜索时，源文件需可读取。
-
-共享库的结构升级通过事务完成，原文、文件路径和关键词索引保持可用。
 
 索引状态写入标准错误。关键词搜索的标准输出按原文位置列出命中窗口：
 
@@ -52,6 +68,12 @@ D:\books\novel.txt:12:3
 行、列从 1 开始，列按 Unicode 码点计算。终端中的摘要用黄色文字高亮命中内容；
 重定向输出或设置 `NO_COLOR` 时使用上例中的方括号。摘要用 JSON
 转义表示原文中的换行、制表符等控制字符。
+
+`search --json` 输出 `{ "total": N, "results": [...] }`。 每项包含
+`path`、`aliases`、`line`、`column`、`start`、`end`、`ranges`、`excerpt`，
+语义结果另含 `score`。偏移从 0 开始，使用 Unicode 码点、左闭右开区间； `ranges`
+使用相同的正文绝对坐标，`excerpt` 保存原始上下文。
+诊断和索引进度输出到标准错误，便于管道读取 JSON。
 
 ## GUI 书库与阅读器
 
@@ -111,10 +133,10 @@ DUI 及其前端依赖；关闭所有阅读窗口后，服务自动退出。
   TCP 端口，无监听时自动启动，有监听时提示重启无响应服务；
   安装程序和模型下载由用户手动执行。 全库查询复用一个查询向量，并合并各书的 Top
   K；各书使用相同的模型与分块配置。
-  缓存缺失时显示书籍与配置提示，可先在源数据库中通过 CLI 建立，再导出 `.seb`：
+  缓存缺失时显示书籍与配置提示，可按对应窗口更新源文本生成的 `.seb`：
 
   ```powershell
-  deno run -A lsearch.ts --db "D:\books\library.db" --semantic --window 1 "初始化索引"
+  deno task lsearch index "D:\books\novel.txt" --window 1
   ```
 
 - 搜索结果栏显示本次请求与结果 DOM 构建耗时；悬停结果计数可查看开库、检索、
@@ -204,7 +226,7 @@ GUI 以只读方式打开电子书和数据库。原文刷新和向量索引建�
 hash；转换全程只读源数据库。
 
 ```powershell
-deno task export-seb "D:\books\library.db" "D:\books"
+deno task lsearch export --db "D:\books\library.db" --out "D:\books"
 ```
 
 目标目录需已存在。文件按源书名命名，同名书附加内容 hash；
@@ -225,15 +247,17 @@ deno task export-seb "D:\books\library.db" "D:\books"
 
 ## 数据库状态
 
-省略查询词即可查看所选数据库的状态：
+使用 `status` 查看电子书库或共享数据库：
 
 ```powershell
-deno run -A lsearch.ts
-deno run -A lsearch.ts --db "D:\books\library.db"
-deno run -A lsearch.ts --db "D:\books\library.db" -v
+deno task lsearch status
+deno task lsearch status --in "D:\books\novel.seb" -v
+deno task lsearch status --db "D:\books\library.db"
+deno task lsearch status --db "D:\books\library.db" -v
 ```
 
-概要包括：
+电子书库状态显示去重书籍数量、字符总数和各书的语义配置数量， `-v` 进一步列出内容
+hash 与配置。共享数据库概要包括：
 
 - 数据库路径、结构版本和文件字节数。
 - 已登记的文件路径数量、按 hash 去重的内容数量。
@@ -251,11 +275,12 @@ deno run -A lsearch.ts --db "D:\books\library.db" -v
 共享该内容的路径数量，以及该文件各语义配置的 passages 数和向量字节数。
 
 状态查看以只读方式打开已有数据库，统计以库中保存的内容为准；
-源文件检查、内容刷新和向量生成在搜索时执行。数据库文件需已存在，文件缺失或格式无效时明确报错。
+源文件检查、内容刷新和向量生成通过 `index`
+执行。数据库文件需已存在，文件缺失或格式无效时明确报错。
 
 ## 语义搜索
 
-语义搜索会先检查本机 Ollama 服务和 `qwen3-embedding:0.6b`，按需要逐项询问：
+语义索引构建会先检查本机 Ollama 服务和 `qwen3-embedding:0.6b`，按需要逐项询问：
 
 - Ollama 尚未安装：确认后通过
   `winget install --id Ollama.Ollama --exact --source winget` 安装。Ollama
@@ -281,9 +306,10 @@ ollama pull qwen3-embedding:0.6b
 使用完整的自然语言描述搜索情节：
 
 ```powershell
-deno run -A lsearch.ts --semantic "D:\books\novel.txt" "争吵后独自出门散心"
-deno run -A lsearch.ts --semantic "遭到误解后离开，后来又与朋友和好"
-deno run -A lsearch.ts --semantic --window 3 --top-k 5 "先争吵，然后离家，最后后悔"
+deno task lsearch index "D:\books\novel.txt" --window 3
+deno task lsearch search "争吵后独自出门散心" --in "D:\books\novel.seb" --semantic --window 3
+deno task lsearch search "遭到误解后离开，后来又与朋友和好" --semantic
+deno task lsearch search "先争吵，然后离家，最后后悔" --semantic --window 3 --top-k 5
 ```
 
 - `--semantic`：使用语义模式，整句查询作为自然语言输入。
@@ -294,8 +320,9 @@ deno run -A lsearch.ts --semantic --window 3 --top-k 5 "先争吵，然后离家
   Top-K。`N` 和 `K` 均为正安全整数。
 - 结果包含原文路径、行列位置、相似度分数和上下文，相关窗口整体使用黄色高亮或方括号标识。
 
-首次语义搜索会为所选内容建立 1024
-维向量缓存，后续搜索复用内容向量并生成查询向量。 模型调用在 SQLite
+`index` 为所选内容建立 1024
+维文档向量；语义查询复用内容向量，仅生成一个查询向量。
+查询窗口须与已保存配置对应，缺失配置时会给出构建提示。模型调用在 SQLite
 写事务之外完成，单份内容的向量全部生成成功后原子写入。 相同 hash
 的路径共享缓存；内容更新时按新内容建立缓存，无引用内容的向量随原文一起清理。
 模型 digest、向量维度、分块规则和窗口大小共同标识缓存配置。

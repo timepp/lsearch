@@ -1,8 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { Buffer } from "node:buffer";
-import { basename, join, parse, resolve } from "node:path";
-import { openCachedIndex } from "./lsearch.ts";
-import { createSemanticSchema, SEMANTIC_INSTRUCTION } from "./semantic.ts";
+import { basename, dirname, extname, join, parse, resolve } from "node:path";
+import { openCachedIndex, openIndex, readSourceFile } from "./lsearch.ts";
+import {
+  buildSemanticIndex,
+  createSemanticSchema,
+  SEMANTIC_INSTRUCTION,
+  semanticProfile,
+} from "./semantic.ts";
 
 const APPLICATION_ID = 0x53454231;
 const FORMAT_VERSION = 1;
@@ -62,6 +67,125 @@ export function readSEBMetadata(db: DatabaseSync): SEBMetadata {
     bytes: row.bytes,
     characters: row.characters,
   };
+}
+
+function copySemanticCache(
+  from: DatabaseSync,
+  sourceId: number,
+  to: DatabaseSync,
+  targetId: number,
+): void {
+  for (
+    const profile of from.prepare(
+      "SELECT profile, chunk_count FROM semantic_index WHERE content_id = ?",
+    ).iterate(sourceId)
+  ) {
+    if (
+      typeof profile.profile !== "string" ||
+      typeof profile.chunk_count !== "number"
+    ) {
+      throw new Error("Invalid source semantic profile.");
+    }
+    to.prepare("INSERT INTO semantic_index VALUES (?, ?, ?)")
+      .run(targetId, profile.profile, profile.chunk_count);
+    const insert = to.prepare(
+      "INSERT INTO semantic_chunk VALUES (?, ?, ?, ?, ?)",
+    );
+    let count = 0;
+    for (
+      const chunk of from.prepare(`
+      SELECT start_offset, end_offset, embedding FROM semantic_chunk
+      WHERE content_id = ? AND profile = ? ORDER BY start_offset
+    `).iterate(sourceId, profile.profile)
+    ) {
+      if (
+        typeof chunk.start_offset !== "number" ||
+        typeof chunk.end_offset !== "number" ||
+        !(chunk.embedding instanceof Uint8Array)
+      ) throw new Error("Invalid source semantic passage.");
+      insert.run(
+        targetId,
+        profile.profile,
+        chunk.start_offset,
+        chunk.end_offset,
+        chunk.embedding,
+      );
+      count++;
+    }
+    if (count !== profile.chunk_count) {
+      throw new Error("The source semantic cache has missing passages.");
+    }
+  }
+}
+
+export async function indexSEB(
+  filename: string,
+  window = 1,
+  verbose = false,
+): Promise<string> {
+  const source = Deno.realPathSync(filename);
+  if (
+    !Deno.statSync(source).isFile || extname(source).toLowerCase() === ".seb"
+  ) {
+    throw new Error("index requires a UTF-8 source file, such as .txt or .md.");
+  }
+  const destination = join(dirname(source), `${parse(source).name}.seb`);
+  let existing: DatabaseSync | undefined;
+  try {
+    const info = Deno.lstatSync(destination);
+    if (!info.isFile || info.isSymlink) {
+      throw new Error(`Output must be a regular SEB file: ${destination}`);
+    }
+    existing = openSEB(destination);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  let temporary: string | undefined;
+  try {
+    const metadata = existing ? readSEBMetadata(existing) : undefined;
+    const currentSource = await readSourceFile(source);
+    const profile = await semanticProfile(window, false);
+    if (
+      existing && metadata?.sha256 === currentSource.sha256 &&
+      metadata.title === parse(source).name &&
+      existing.prepare(
+        "SELECT 1 FROM semantic_index WHERE content_id = 1 AND profile = ?",
+      ).get(profile)
+    ) {
+      await buildSemanticIndex({
+        db: existing,
+        path: destination,
+        sources: [{ ...currentSource, id: 1, aliases: [], reused: true }],
+      }, { window, verbose, cachedOnly: true, profile });
+      console.error(`Semantic ebook reused: ${destination}`);
+      return destination;
+    }
+    temporary = Deno.makeTempDirSync({
+      dir: dirname(source),
+      prefix: ".lsearch-",
+    });
+    const database = join(temporary, "index.db");
+    const index = await openIndex(source, database);
+    try {
+      const current = index.sources[0];
+      const sameContent = metadata?.sha256 === current.sha256;
+      if (existing && sameContent) {
+        copySemanticCache(existing, 1, index.db, current.id);
+      }
+      await buildSemanticIndex(index, { window, verbose, profile });
+    } finally {
+      index.db.close();
+    }
+    existing?.close();
+    existing = undefined;
+    const [staged] = exportSEB(database, temporary);
+    Deno.renameSync(staged, destination);
+    console.error(`Semantic ebook updated: ${destination}`);
+    return destination;
+  } finally {
+    existing?.close();
+    if (temporary) Deno.removeSync(temporary, { recursive: true });
+  }
 }
 
 export function exportSEB(database: string, directory: string): string[] {
@@ -130,46 +254,7 @@ export function exportSEB(database: string, directory: string): string[] {
           Buffer.byteLength(source.body, "utf8"),
           Array.from(source.body).length,
         );
-        for (
-          const profile of index.db.prepare(
-            "SELECT profile, chunk_count FROM semantic_index WHERE content_id = ?",
-          ).iterate(source.id)
-        ) {
-          if (
-            typeof profile.profile !== "string" ||
-            typeof profile.chunk_count !== "number"
-          ) throw new Error("Invalid source semantic profile.");
-          db.prepare("INSERT INTO semantic_index VALUES (1, ?, ?)").run(
-            profile.profile,
-            profile.chunk_count,
-          );
-          const insert = db.prepare(
-            "INSERT INTO semantic_chunk VALUES (1, ?, ?, ?, ?)",
-          );
-          let count = 0;
-          for (
-            const chunk of index.db.prepare(`
-              SELECT start_offset, end_offset, embedding FROM semantic_chunk
-              WHERE content_id = ? AND profile = ? ORDER BY start_offset
-            `).iterate(source.id, profile.profile)
-          ) {
-            if (
-              typeof chunk.start_offset !== "number" ||
-              typeof chunk.end_offset !== "number" ||
-              !(chunk.embedding instanceof Uint8Array)
-            ) throw new Error("Invalid source semantic passage.");
-            insert.run(
-              profile.profile,
-              chunk.start_offset,
-              chunk.end_offset,
-              chunk.embedding,
-            );
-            count++;
-          }
-          if (count !== profile.chunk_count) {
-            throw new Error("The source semantic cache has missing passages.");
-          }
-        }
+        copySemanticCache(index.db, source.id, db, 1);
         db.exec("COMMIT");
       } finally {
         db.close();
@@ -181,17 +266,5 @@ export function exportSEB(database: string, directory: string): string[] {
     throw error;
   } finally {
     index.db.close();
-  }
-}
-
-if (import.meta.main) {
-  try {
-    if (Deno.args.length !== 2) {
-      throw new Error('Usage: deno task export-seb "<database>" "<directory>"');
-    }
-    for (const path of exportSEB(Deno.args[0], Deno.args[1])) console.log(path);
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    Deno.exitCode = 1;
   }
 }

@@ -186,55 +186,53 @@ export async function prepareSemanticQuery(
   return {
     query,
     window,
-    profile: JSON.stringify({
-      model: MODEL,
-      digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
-      dimensions: DIMENSIONS,
-      chunkSize: CHUNK_SIZE,
-      overlap: OVERLAP,
-      window,
-      format: 1,
-    }),
+    profile: await semanticProfile(window, cachedOnly),
   };
 }
 
-export async function semanticSearch(
+export async function semanticProfile(
+  window: number,
+  cachedOnly: boolean,
+): Promise<string> {
+  if (!Number.isSafeInteger(window) || window < 1) {
+    throw new Error("--window must be a positive safe integer.");
+  }
+  return JSON.stringify({
+    model: MODEL,
+    digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
+    dimensions: DIMENSIONS,
+    chunkSize: CHUNK_SIZE,
+    overlap: OVERLAP,
+    window,
+    format: 1,
+  });
+}
+
+export async function buildSemanticIndex(
   index: Index,
-  query: string,
   {
     window = 1,
-    topK = 5,
     verbose = false,
     cachedOnly = false,
-    preparedQuery,
+    profile,
   }: {
     window?: number;
-    topK?: number;
     verbose?: boolean;
     cachedOnly?: boolean;
-    preparedQuery?: SemanticQuery;
+    profile?: string;
   } = {},
-): Promise<SemanticMatch[]> {
-  if (!query.trim()) throw new Error("Semantic query must contain text.");
-  for (const [name, value] of Object.entries({ window, "top-k": topK })) {
-    if (!Number.isSafeInteger(value) || value < 1) {
-      throw new Error(`--${name} must be a positive safe integer.`);
-    }
+) {
+  if (!Number.isSafeInteger(window) || window < 1) {
+    throw new Error("--window must be a positive safe integer.");
   }
   const documents = index.sources.map((source) => ({
     source,
     windows: semanticWindows(source.body, window),
   }));
-  if (!documents.some((document) => document.windows.length)) return [];
   const { db } = index;
   // Keep the read-only snapshot stable; release writable snapshots for cache writes.
   if (!cachedOnly) db.exec("COMMIT");
-  const prepared = preparedQuery ??
-    await prepareSemanticQuery(query, window, cachedOnly);
-  if (prepared.query !== query || prepared.window !== window) {
-    throw new Error("Prepared semantic query does not match the search.");
-  }
-  const { profile } = prepared;
+  profile ??= await semanticProfile(window, cachedOnly);
   function trace(sql: string, parameters: SqlParameter[] = []): string {
     logSql(sql, parameters, verbose);
     return sql;
@@ -257,6 +255,7 @@ export async function semanticSearch(
     }
   }
   for (const { source, windows } of documents) {
+    checkContent(source);
     const cacheSql = trace(
       "SELECT chunk_count FROM semantic_index WHERE content_id = ? AND profile = ?",
       [source.id, profile],
@@ -323,6 +322,50 @@ export async function semanticSearch(
       throw error;
     }
   }
+  if (!cachedOnly) db.exec("BEGIN");
+  return { documents, profile, checkContent, trace };
+}
+
+export async function semanticSearch(
+  index: Index,
+  query: string,
+  {
+    window = 1,
+    topK = 5,
+    verbose = false,
+    cachedOnly = false,
+    preparedQuery,
+  }: {
+    window?: number;
+    topK?: number;
+    verbose?: boolean;
+    cachedOnly?: boolean;
+    preparedQuery?: SemanticQuery;
+  } = {},
+): Promise<SemanticMatch[]> {
+  if (!query.trim()) throw new Error("Semantic query must contain text.");
+  for (const [name, value] of Object.entries({ window, "top-k": topK })) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error(`--${name} must be a positive safe integer.`);
+    }
+  }
+  if (!index.sources.some((source) => source.body.trim())) return [];
+  const prepared = preparedQuery ??
+    await prepareSemanticQuery(query, window, cachedOnly);
+  if (prepared.query !== query || prepared.window !== window) {
+    throw new Error("Prepared semantic query does not match the search.");
+  }
+  const { documents, profile, checkContent, trace } = await buildSemanticIndex(
+    index,
+    {
+      window,
+      verbose,
+      cachedOnly,
+      profile: prepared.profile,
+    },
+  );
+  const { db } = index;
+  if (!cachedOnly) db.exec("COMMIT");
   if (!prepared.vector) {
     [prepared.vector] = await embed([
       `Instruct: ${SEMANTIC_INSTRUCTION}\nQuery: ${query}`,

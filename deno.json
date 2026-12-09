@@ -1,10 +1,10 @@
 {
   "exclude": ["gui/.vite"],
   "tasks": {
+    "lsearch": "deno run -A lsearch.ts",
     "check": "deno check lsearch.ts lsearch_test.ts semantic_test.ts ollama_test.ts seb.ts && deno task --config gui/deno.json check",
-    "gui": "deno run -A --config gui/deno.json gui/main.ts",
-    "export-seb": "deno run --allow-read --allow-write seb.ts",
-    "test": "deno test --allow-read --allow-write",
+    "gui": "deno run -A lsearch.ts gui",
+    "test": "deno test --allow-read --allow-write --allow-run=deno",
     "lint": "deno lint",
     "fmt": "deno fmt"
   }
