@@ -1368,6 +1368,7 @@ progress.oninput = () => {
   progressTimer = setTimeout(seekProgress, 80);
 };
 progress.onchange = seekProgress;
+progress.onpointerup = () => progress.blur();
 document.addEventListener("keydown", (event) => {
   if (
     historyDialog.open || personEditor.open || backgroundDialog.open ||
