@@ -600,6 +600,7 @@ async function navigate(
   match?: SearchResult,
   backwards = false,
   scrollShift?: number,
+  lineDirection?: -1 | 1,
 ): Promise<boolean> {
   clearTimeout(progressTimer);
   hideSelectionToolbar();
@@ -607,8 +608,13 @@ async function navigate(
   const changedBook = readingBook?.id !== book.id ||
     readingBook.sha256 !== book.sha256;
   const capacity = reader.capacity();
-  backwards = backwards || (offset === book.characters && offset > 0);
-  const start = backwards ? Math.max(0, offset - capacity) : offset;
+  backwards = backwards ||
+    (lineDirection === undefined && offset === book.characters && offset > 0);
+  const start = lineDirection === -1
+    ? Math.max(0, offset - Math.floor(capacity / 2))
+    : backwards
+    ? Math.max(0, offset - capacity)
+    : offset;
   const length = backwards ? Math.max(1, offset - start) : capacity;
   let response: BookExcerpt;
   let bookChapters = readingChapters;
@@ -656,9 +662,13 @@ async function navigate(
     match?.ranges ?? [],
     backwards,
     people,
-    scrollShift === undefined ? undefined : {
-      shift: scrollShift,
+    scrollShift === undefined && lineDirection === undefined ? undefined : {
+      shift: scrollShift ?? 0,
       hasMore: response.end < book.characters,
+      line: lineDirection === undefined ? undefined : {
+        anchor: offset,
+        direction: lineDirection,
+      },
     },
   );
   readingBook = book;
@@ -719,6 +729,16 @@ async function resizePages(): Promise<void> {
       previousStarts = [];
     }
   }
+}
+
+async function scrollLine(direction: -1 | 1): Promise<void> {
+  pauseAutoReading();
+  const page = currentPage;
+  const book = readingBook;
+  if (!page || !book || !book.characters) return;
+  if (
+    await navigate(book, page.start, selectedMatch, false, undefined, direction)
+  ) previousStarts = [];
 }
 
 function pauseAutoReading(): void {
@@ -1358,7 +1378,10 @@ document.addEventListener("keydown", (event) => {
         "input, textarea, select, [contenteditable]",
       ))
   ) return;
-  if (["PageDown", "ArrowRight"].includes(event.key) && !next.disabled) {
+  if (["ArrowUp", "ArrowDown"].includes(event.key) && readingBook) {
+    event.preventDefault();
+    void run(() => scrollLine(event.key === "ArrowUp" ? -1 : 1));
+  } else if (["PageDown", "ArrowRight"].includes(event.key) && !next.disabled) {
     event.preventDefault();
     next.click();
   } else if (

@@ -1,4 +1,5 @@
 import { delimiter, join } from "node:path";
+import { createConnection } from "node:net";
 
 export const MODEL = "qwen3-embedding:0.6b";
 const OLLAMA = "http://127.0.0.1:11434";
@@ -8,7 +9,8 @@ export interface SetupHost {
   confirm(message: string): Promise<boolean>;
   findExecutable(): Promise<string | undefined>;
   install(): Promise<void>;
-  start(executable: string): Promise<void>;
+  start(executable: string, timeout?: number): Promise<void>;
+  isListening(): Promise<boolean>;
 }
 
 class ConnectionError extends Error {}
@@ -134,7 +136,7 @@ async function install(): Promise<void> {
   }
 }
 
-async function start(executable: string): Promise<void> {
+async function start(executable: string, timeout = 30_000): Promise<void> {
   const local = Deno.env.get("LOCALAPPDATA");
   if (!local) {
     throw new Error("LOCALAPPDATA is required for Ollama service logs.");
@@ -142,16 +144,15 @@ async function start(executable: string): Promise<void> {
   const directory = join(local, "lsearch");
   await Deno.mkdir(directory, { recursive: true });
   const log = join(directory, `ollama-${crypto.randomUUID()}`);
-  const output = await new Deno.Command("powershell.exe", {
+  const status = await new Deno.Command("powershell.exe", {
     args: [
       "-NoProfile",
       "-NonInteractive",
       "-Command",
       '$ErrorActionPreference = "Stop"; ' +
-      '$process = Start-Process -FilePath $env:LSEARCH_OLLAMA_EXE -ArgumentList "serve" ' +
+      "Start-Process -FilePath $env:LSEARCH_OLLAMA_EXE -ArgumentList serve " +
       "-RedirectStandardOutput $env:LSEARCH_OLLAMA_STDOUT " +
-      "-RedirectStandardError $env:LSEARCH_OLLAMA_STDERR -WindowStyle Hidden -PassThru; " +
-      "$process.Id",
+      "-RedirectStandardError $env:LSEARCH_OLLAMA_STDERR -WindowStyle Hidden",
     ],
     env: {
       OLLAMA_HOST: "127.0.0.1:11434",
@@ -160,33 +161,57 @@ async function start(executable: string): Promise<void> {
       LSEARCH_OLLAMA_STDERR: `${log}.stderr.log`,
     },
     stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  if (!output.success) {
+    stdout: "null",
+    stderr: "inherit",
+  }).spawn().status;
+  if (!status.success) {
     throw new Error(
-      `Could not start Ollama: ${new TextDecoder().decode(output.stderr)}`,
+      `Could not start Ollama (exit code ${status.code}). Check the terminal and ${log}.*.log.`,
     );
   }
-  const pid = Number(new TextDecoder().decode(output.stdout).trim());
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    throw new Error(
-      `Ollama startup returned an invalid PID. Logs: ${log}.*.log`,
-    );
-  }
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     if (await availableTags() !== undefined) {
       console.error(
-        `Ollama is running in the background (PID ${pid}). Logs: ${log}.*.log`,
+        `Ollama is running in the background. Logs: ${log}.*.log`,
       );
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error(
-    `Ollama did not become ready within 30 seconds (PID ${pid}). Check ${log}.*.log and retry.`,
+    `Ollama did not become ready within ${
+      timeout / 1000
+    } seconds. Check ${log}.*.log and retry.`,
   );
+}
+
+function isListening(): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port: 11434 });
+    socket.setTimeout(3000);
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", (error) => {
+      socket.destroy();
+      if ("code" in error && error.code === "ECONNREFUSED") resolve(false);
+      else {reject(
+          new Error(`Could not check the Ollama port: ${error.message}`, {
+            cause: error,
+          }),
+        );}
+    });
+    socket.once("timeout", () => {
+      socket.destroy();
+      reject(
+        new Error(
+          "Ollama TCP port check timed out. Check local firewall settings and retry.",
+        ),
+      );
+    });
+  });
 }
 
 const systemHost: SetupHost = {
@@ -195,6 +220,7 @@ const systemHost: SetupHost = {
   findExecutable,
   install,
   start,
+  isListening,
 };
 
 function findModel(data: unknown): Record<string, unknown> | undefined {
@@ -214,8 +240,51 @@ function modelDigest(model: Record<string, unknown>): string {
   return model.digest;
 }
 
-export async function installedModelDigest(): Promise<string> {
-  const model = findModel(await ollama("/api/tags", undefined, 2000));
+let startingService: Promise<void> | undefined;
+
+async function startInstalledService(host: SetupHost): Promise<void> {
+  if (!startingService) {
+    startingService = (async () => {
+      if (host.platform !== "windows") {
+        throw new Error(
+          `Start Ollama with "ollama serve" at ${OLLAMA}, then retry.`,
+        );
+      }
+      const executable = await host.findExecutable();
+      if (!executable) {
+        throw new Error(
+          "Ollama executable was not found. Install Ollama, or add it to PATH, then retry.",
+        );
+      }
+      console.error("Starting the installed Ollama service in the background.");
+      await host.start(executable, 10_000);
+    })().finally(() => {
+      startingService = undefined;
+    });
+  }
+  await startingService;
+}
+
+export async function installedModelDigest(host = systemHost): Promise<string> {
+  let data: unknown;
+  try {
+    data = await ollama("/api/tags", undefined, 2000);
+  } catch (error) {
+    if (!(error instanceof ConnectionError)) throw error;
+    if (
+      error.cause instanceof DOMException &&
+      error.cause.name === "TimeoutError" &&
+      await host.isListening()
+    ) {
+      throw new Error(
+        `Ollama did not respond within 2 seconds. Restart the unresponsive Ollama service, then retry. ${error.message}`,
+        { cause: error },
+      );
+    }
+    await startInstalledService(host);
+    data = await ollama("/api/tags", undefined, 2000);
+  }
+  const model = findModel(data);
   if (!model) {
     throw new Error(`Model ${MODEL} is missing. Run: ollama pull ${MODEL}`);
   }

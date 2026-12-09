@@ -14,6 +14,7 @@ import {
   personNameRanges,
   prepareBook,
   readingCharacters,
+  readingLineShift,
   ReadingPacer,
   ReadingScrollMotion,
   searchStart,
@@ -25,6 +26,24 @@ import {
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("manual line scrolling follows laid-out lines and clamps at book edges", () => {
+  const lines = [
+    { start: 0, top: 0 },
+    { start: 12, top: 38 },
+    { start: 13, top: 76 },
+    { start: 30, top: 120 },
+    { start: 45, top: 158 },
+  ];
+  assert.equal(readingLineShift(lines, 0, -1, 140), 0);
+  assert.equal(readingLineShift(lines, 0, 1, 140), 38);
+  assert.equal(readingLineShift(lines, 12, 1, 140), 76);
+  assert.equal(readingLineShift(lines, 25, -1, 140), 38);
+  assert.equal(readingLineShift(lines, 30, -1, 140), 76);
+  assert.equal(readingLineShift(lines, 30, 1, 140), 140);
+  assert.equal(readingLineShift(lines, 45, 1, 140), 140);
+  assert.equal(readingLineShift(lines, 0, 1, 0), 0);
+});
 
 Deno.test("automatic reading accepts page and scroll modes with adjustable positive integer speeds", () => {
   for (const mode of ["page", "scroll"]) {

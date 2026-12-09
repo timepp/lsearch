@@ -6,6 +6,7 @@ import {
   type PersonNameRange,
   readingCharacters,
   type ReadingLine,
+  readingLineShift,
   ReadingScrollMotion,
   viewportPageSize,
 } from "./reader.ts";
@@ -13,6 +14,7 @@ import {
 export interface ScrollReadingOptions {
   shift: number;
   hasMore: boolean;
+  line?: { anchor: number; direction: -1 | 1 };
 }
 
 interface ScrollReadingUpdate {
@@ -263,7 +265,18 @@ export class ViewportReader {
       const height = Math.max(box.height, flow.scrollHeight);
       lines.push({ top: height, start: characters.length, characters: 0 });
       const maximum = Math.max(0, height - this.viewport.clientHeight);
-      let shift = Math.min(scroll.shift, maximum);
+      const step = scroll.line;
+      let shift = step
+        ? readingLineShift(
+          lines,
+          findBoundary(
+            characters.length,
+            (index) => excerpt.start + characters[index].end > step.anchor,
+          ),
+          step.direction,
+          maximum,
+        )
+        : Math.min(scroll.shift, maximum);
       this.advanceScroll = (amount, elapsed) => {
         shift = this.scrollMotion.advance(
           lines,

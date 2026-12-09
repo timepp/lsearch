@@ -1,5 +1,113 @@
 import assert from "node:assert/strict";
-import { ensureOllama, MODEL, type SetupHost } from "./ollama.ts";
+import {
+  ensureOllama,
+  installedModelDigest,
+  MODEL,
+  type SetupHost,
+} from "./ollama.ts";
+
+Deno.test("cached search reuses a running service and starts a stopped installed service once", async () => {
+  const fixture = setupFixture();
+  try {
+    fixture.state.online = true;
+    fixture.state.model = true;
+    assert.equal(await installedModelDigest(fixture.host), "model-digest");
+    assert.deepEqual(fixture.events, ["tags"]);
+    fixture.events.length = 0;
+    fixture.state.online = false;
+    fixture.state.installed = true;
+    assert.deepEqual(
+      await Promise.all([
+        installedModelDigest(fixture.host),
+        installedModelDigest(fixture.host),
+      ]),
+      ["model-digest", "model-digest"],
+    );
+    assert.equal(fixture.events.filter((event) => event === "start").length, 1);
+    assert.equal(
+      fixture.events.some((event) => event.startsWith("confirm:")),
+      false,
+    );
+    assert.equal(fixture.events.includes("install"), false);
+    assert.equal(fixture.events.includes("pull"), false);
+  } finally {
+    fixture.restore();
+  }
+});
+
+Deno.test("cached search reports timeout without starting another Ollama service", async () => {
+  const fixture = setupFixture();
+  const fetch = globalThis.fetch;
+  try {
+    fixture.state.online = true;
+    globalThis.fetch = async (_url, options) => {
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      options?.signal?.throwIfAborted();
+      throw new Error("Expected the short probe to time out.");
+    };
+    await assert.rejects(
+      () => installedModelDigest(fixture.host),
+      /within 2 seconds/u,
+    );
+    assert.deepEqual(fixture.events, []);
+  } finally {
+    globalThis.fetch = fetch;
+    fixture.restore();
+  }
+});
+
+Deno.test("cached search starts Ollama when connection refusal is masked by HTTP timeout", async () => {
+  const fixture = setupFixture();
+  const fetch = globalThis.fetch;
+  try {
+    fixture.state.installed = true;
+    fixture.state.model = true;
+    globalThis.fetch = (url, options) => {
+      if (!fixture.state.online) {
+        return Promise.reject(
+          new DOMException("Connection timed out", "TimeoutError"),
+        );
+      }
+      return fetch(url, options);
+    };
+    assert.equal(await installedModelDigest(fixture.host), "model-digest");
+    assert.equal(fixture.events.filter((event) => event === "start").length, 1);
+  } finally {
+    fixture.restore();
+  }
+});
+
+Deno.test("cached search surfaces startup failures and never installs or pulls models", async () => {
+  const fixture = setupFixture();
+  try {
+    await assert.rejects(
+      () => installedModelDigest(fixture.host),
+      /not found/u,
+    );
+    fixture.state.installed = true;
+    fixture.state.startFails = true;
+    await assert.rejects(
+      () => installedModelDigest(fixture.host),
+      /startup failed/u,
+    );
+    fixture.state.startFails = false;
+    await assert.rejects(
+      () => installedModelDigest(fixture.host),
+      /model.*missing/iu,
+    );
+    fixture.state.httpError = true;
+    const starts = fixture.events.filter((event) => event === "start").length;
+    await assert.rejects(() => installedModelDigest(fixture.host), /500/u);
+    assert.equal(
+      fixture.events.filter((event) => event === "start").length,
+      starts,
+    );
+    assert.equal(fixture.events.includes("install"), false);
+    assert.equal(fixture.events.includes("pull"), false);
+  } finally {
+    fixture.restore();
+  }
+});
 
 function setupFixture() {
   const fetch = globalThis.fetch;
@@ -20,6 +128,9 @@ function setupFixture() {
   };
   const host: SetupHost = {
     platform: "windows",
+    isListening() {
+      return Promise.resolve(state.online);
+    },
     confirm(message) {
       events.push(`confirm:${message}`);
       return Promise.resolve(state.consent.shift() ?? false);

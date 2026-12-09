@@ -35,6 +35,20 @@ export interface ReadingLine {
   characters: number;
 }
 
+export function readingLineShift(
+  lines: readonly { top: number; start: number }[],
+  anchor: number,
+  direction: -1 | 1,
+  maximum: number,
+): number {
+  const index = Math.max(
+    0,
+    findBoundary(lines.length, (index) => lines[index].start > anchor) - 1,
+  );
+  const target = Math.max(0, Math.min(lines.length - 1, index + direction));
+  return Math.max(0, Math.min(maximum, lines[target].top));
+}
+
 export class ReadingPacer {
   private timestamp: number | undefined;
   private remaining = 1;
