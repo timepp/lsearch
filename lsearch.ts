@@ -415,6 +415,28 @@ export async function openIndex(
   }
 }
 
+export function findTextOccurrences(body: string, query: Query): Occurrence[] {
+  const occurrences: Occurrence[] = [];
+  for (const [group, alternatives] of query.entries()) {
+    for (const term of alternatives) {
+      if (!term.length) throw new Error("Search terms must contain text.");
+      const length = Array.from(term).length;
+      let unit = 0;
+      let offset = 0;
+      for (
+        let found = body.indexOf(term);
+        found >= 0;
+        found = body.indexOf(term, found + 1)
+      ) {
+        offset += Array.from(body.slice(unit, found)).length;
+        occurrences.push({ group, term, start: offset, end: offset + length });
+        unit = found;
+      }
+    }
+  }
+  return occurrences;
+}
+
 export function findOccurrences(
   db: DatabaseSync,
   query: Query,

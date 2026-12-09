@@ -8,7 +8,7 @@
       "args": [
         "task",
         "gui",
-        "${env:OneDriveConsumer}\\fun\\novel\\col.db"
+        "${env:OneDriveConsumer}\\fun\\novel"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

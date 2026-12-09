@@ -13,7 +13,7 @@ const DIMENSIONS = 1024;
 const CHUNK_SIZE = 500;
 const OVERLAP = 100;
 const BATCH_SIZE = 8;
-const INSTRUCTION =
+export const SEMANTIC_INSTRUCTION =
   "Retrieve passages from Chinese novels that match the described events, character relationships, and emotional changes.";
 
 export interface SemanticMatch extends TextRange {
@@ -128,7 +128,10 @@ function similarity(bytes: Uint8Array, query: Float32Array): number {
   return Math.max(-1, Math.min(1, score));
 }
 
-function compare(a: SemanticMatch, b: SemanticMatch): number {
+export function compareSemanticMatches(
+  a: SemanticMatch,
+  b: SemanticMatch,
+): number {
   return a.score - b.score || b.source.path.localeCompare(a.source.path) ||
     b.start - a.start;
 }
@@ -143,30 +146,74 @@ function offer(
     let index = heap.length - 1;
     while (index > 0) {
       const parent = Math.floor((index - 1) / 2);
-      if (compare(heap[index], heap[parent]) >= 0) break;
+      if (compareSemanticMatches(heap[index], heap[parent]) >= 0) break;
       [heap[index], heap[parent]] = [heap[parent], heap[index]];
       index = parent;
     }
     return;
   }
-  if (compare(match, heap[0]) <= 0) return;
+  if (compareSemanticMatches(match, heap[0]) <= 0) return;
   heap[0] = match;
   let index = 0;
   while (index * 2 + 1 < heap.length) {
     let child = index * 2 + 1;
     if (
-      child + 1 < heap.length && compare(heap[child + 1], heap[child]) < 0
+      child + 1 < heap.length &&
+      compareSemanticMatches(heap[child + 1], heap[child]) < 0
     ) child++;
-    if (compare(heap[index], heap[child]) <= 0) break;
+    if (compareSemanticMatches(heap[index], heap[child]) <= 0) break;
     [heap[index], heap[child]] = [heap[child], heap[index]];
     index = child;
   }
 }
 
+export interface SemanticQuery {
+  query: string;
+  window: number;
+  profile: string;
+  vector?: Float32Array;
+}
+
+export async function prepareSemanticQuery(
+  query: string,
+  window: number,
+  cachedOnly: boolean,
+): Promise<SemanticQuery> {
+  if (!query.trim()) throw new Error("Semantic query must contain text.");
+  if (!Number.isSafeInteger(window) || window < 1) {
+    throw new Error("--window must be a positive safe integer.");
+  }
+  return {
+    query,
+    window,
+    profile: JSON.stringify({
+      model: MODEL,
+      digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
+      dimensions: DIMENSIONS,
+      chunkSize: CHUNK_SIZE,
+      overlap: OVERLAP,
+      window,
+      format: 1,
+    }),
+  };
+}
+
 export async function semanticSearch(
   index: Index,
   query: string,
-  { window = 1, topK = 5, verbose = false, cachedOnly = false } = {},
+  {
+    window = 1,
+    topK = 5,
+    verbose = false,
+    cachedOnly = false,
+    preparedQuery,
+  }: {
+    window?: number;
+    topK?: number;
+    verbose?: boolean;
+    cachedOnly?: boolean;
+    preparedQuery?: SemanticQuery;
+  } = {},
 ): Promise<SemanticMatch[]> {
   if (!query.trim()) throw new Error("Semantic query must contain text.");
   for (const [name, value] of Object.entries({ window, "top-k": topK })) {
@@ -182,15 +229,12 @@ export async function semanticSearch(
   const { db } = index;
   // Keep the read-only snapshot stable; release writable snapshots for cache writes.
   if (!cachedOnly) db.exec("COMMIT");
-  const profile = JSON.stringify({
-    model: MODEL,
-    digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
-    dimensions: DIMENSIONS,
-    chunkSize: CHUNK_SIZE,
-    overlap: OVERLAP,
-    window,
-    format: 1,
-  });
+  const prepared = preparedQuery ??
+    await prepareSemanticQuery(query, window, cachedOnly);
+  if (prepared.query !== query || prepared.window !== window) {
+    throw new Error("Prepared semantic query does not match the search.");
+  }
+  const { profile } = prepared;
   function trace(sql: string, parameters: SqlParameter[] = []): string {
     logSql(sql, parameters, verbose);
     return sql;
@@ -279,9 +323,12 @@ export async function semanticSearch(
       throw error;
     }
   }
-  const [queryVector] = await embed([
-    `Instruct: ${INSTRUCTION}\nQuery: ${query}`,
-  ]);
+  if (!prepared.vector) {
+    [prepared.vector] = await embed([
+      `Instruct: ${SEMANTIC_INSTRUCTION}\nQuery: ${query}`,
+    ]);
+  }
+  const queryVector = prepared.vector;
   if (!cachedOnly) db.exec("BEGIN");
   const heap: SemanticMatch[] = [];
   for (const { source, windows } of documents) {
@@ -311,5 +358,5 @@ export async function semanticSearch(
       throw new Error("The semantic index has missing passages.");
     }
   }
-  return heap.sort((a, b) => compare(b, a));
+  return heap.sort((a, b) => compareSemanticMatches(b, a));
 }

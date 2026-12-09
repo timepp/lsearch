@@ -34,7 +34,7 @@ document.body.innerHTML = `
   <aside class="sidebar">
     <header class="brand">
       <h1>lsearch <span>书库</span></h1>
-      <button id="refresh" class="quiet" title="重新读取数据库缓存">刷新</button>
+      <button id="refresh" class="quiet" title="重新读取书库">刷新</button>
     </header>
     <p id="database" class="database">正在打开书库…</p>
     <form id="search-form" class="search-form" autocomplete="off">
@@ -546,7 +546,7 @@ function renderBooks(): void {
   if (!visible.length) {
     books.textContent = filter
       ? "没有符合筛选条件的书籍。"
-      : "数据库中尚无缓存书籍。";
+      : "书库中尚无可阅读书籍。";
   }
 }
 
@@ -839,7 +839,7 @@ async function loadLibrary(): Promise<void> {
   }
   renderBooks();
   notice.textContent =
-    "只读缓存书库 · 语义搜索使用已有向量，查询向量由本机 Ollama 生成。";
+    "本地只读书库 · 语义搜索使用已有向量，查询向量由本机 Ollama 生成。";
 }
 
 element("books-tab", HTMLButtonElement).onclick = () => tab("books");
@@ -1229,5 +1229,6 @@ await run(async () => {
   }
   await background.restore();
   syncBackgroundControls();
+  if (library?.books.length === 1) await openBook(library.books[0], 0);
   await document.fonts.ready;
 });

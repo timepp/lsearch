@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { lineStarts, location, openDatabase, openIndex } from "../lsearch.ts";
 import { MODEL } from "../ollama.ts";
 import { semanticSearch } from "../semantic.ts";
+import { exportSEB, openSEB, readSEBMetadata } from "../seb.ts";
 import {
   createAPI,
   PAGE_SIZE,
@@ -43,6 +44,271 @@ async function fixture(bodies: string[]) {
     throw error;
   }
 }
+
+function fakeOllama() {
+  const originalFetch = globalThis.fetch;
+  const inputs: string[][] = [];
+  const state = {
+    digest: "gui-test-digest",
+    modelPresent: true,
+    inputs,
+  };
+  globalThis.fetch = (url, options) => {
+    if (String(url).endsWith("/api/tags")) {
+      return Promise.resolve(Response.json({
+        models: state.modelPresent
+          ? [{ name: MODEL, digest: state.digest }]
+          : [],
+      }));
+    }
+    assert.ok(String(url).endsWith("/api/embed"));
+    const { input } = JSON.parse(String(options?.body));
+    state.inputs.push(input);
+    return Promise.resolve(Response.json({
+      embeddings: input.map(() => [1, ...new Array<number>(1023).fill(0)]),
+    }));
+  };
+  return { state, restore: () => globalThis.fetch = originalFetch };
+}
+
+Deno.test("SEB exports preserve text and every vector without changing the source or overwriting files", async () => {
+  const data = await fixture([
+    "书😀名\r\n第一章 起始\r\n命中。".repeat(90),
+    "另一本命中。",
+  ]);
+  const mock = fakeOllama();
+  try {
+    const index = await openIndex(undefined, data.database);
+    try {
+      for (const window of [1, 2]) {
+        await semanticSearch(index, "构建", { window });
+      }
+    } finally {
+      index.db.close();
+    }
+    mock.state.inputs.length = 0;
+    const before = Deno.readFileSync(data.database);
+    const outputs = exportSEB(data.database, data.directory);
+    assert.equal(outputs.length, 2);
+    assert.equal(mock.state.inputs.length, 0);
+    assert.deepEqual(Deno.readFileSync(data.database), before);
+    const source = openDatabase(data.database, true);
+    try {
+      for (const path of outputs) {
+        const db = openSEB(path);
+        try {
+          const metadata = readSEBMetadata(db);
+          const original = source.prepare(
+            "SELECT id, body FROM content WHERE sha256 = ?",
+          )
+            .get(metadata.sha256)!;
+          assert.equal(
+            db.prepare("SELECT body FROM content").get()?.body,
+            original.body,
+          );
+          assert.deepEqual(
+            db.prepare(
+              "SELECT profile, chunk_count FROM semantic_index ORDER BY profile",
+            ).all(),
+            source.prepare(
+              "SELECT profile, chunk_count FROM semantic_index WHERE content_id = ? ORDER BY profile",
+            ).all(original.id!),
+          );
+          assert.deepEqual(
+            db.prepare(
+              "SELECT profile, start_offset, end_offset, embedding FROM semantic_chunk ORDER BY profile, start_offset",
+            ).all(),
+            source.prepare(
+              "SELECT profile, start_offset, end_offset, embedding FROM semantic_chunk WHERE content_id = ? ORDER BY profile, start_offset",
+            ).all(original.id!),
+          );
+          assert.equal(
+            db.prepare("PRAGMA integrity_check").get()?.integrity_check,
+            "ok",
+          );
+          assert.equal(
+            db.prepare(
+              "SELECT count(*) AS count FROM sqlite_schema WHERE name = 'postings'",
+            ).get()?.count,
+            0,
+          );
+          assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
+        } finally {
+          db.close();
+        }
+      }
+    } finally {
+      source.close();
+    }
+    const saved = outputs.map((path) => Deno.readFileSync(path));
+    assert.throws(
+      () => exportSEB(data.database, data.directory),
+      /already exists/u,
+    );
+    assert.deepEqual(outputs.map((path) => Deno.readFileSync(path)), saved);
+    const directory = join(data.directory, "failed-export");
+    Deno.mkdirSync(directory);
+    const broken = openDatabase(data.database);
+    try {
+      broken.prepare(
+        "DELETE FROM semantic_chunk WHERE content_id = (SELECT max(id) FROM content)",
+      ).run();
+    } finally {
+      broken.close();
+    }
+    assert.throws(
+      () => exportSEB(data.database, directory),
+      /missing passages/u,
+    );
+    assert.deepEqual(Array.from(Deno.readDirSync(directory)), []);
+  } finally {
+    mock.restore();
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("SEB file and directory readers retain keyword, bookmark, chapter and refresh behavior", async () => {
+  const body = "书😀名\r\n第一章 起始\r\n😀命中 A|B\r\n下一段 aaa。\n尾部命中";
+  const data = await fixture([body, "另一本😀命中，今天出去。\n回来今天", ""]);
+  try {
+    const shared = createAPI(data.database);
+    const outputs = exportSEB(data.database, data.directory);
+    const api = createAPI(data.directory);
+    const library = api.getLibrary(7);
+    assert.equal(library.books.length, 3);
+    const book = library.books.find((book) =>
+      book.sha256 === shared.getLibrary().books[0].sha256
+    )!;
+    assert.equal(api.getBook(book.id).text, body);
+    assert.equal(
+      api.getPage(book.id, 2, 7).text,
+      Array.from(body).slice(7, 14).join(""),
+    );
+    assert.deepEqual(
+      api.getChapters(book.id).chapters,
+      prepareBook(body).chapters,
+    );
+    const normalize = (
+      reader: ReturnType<typeof createAPI>,
+      matches: Awaited<ReturnType<typeof api.search>>,
+    ) => {
+      const books = reader.getLibrary().books;
+      return matches.results.map((match) => ({
+        sha256: books.find((book) => book.id === match.contentId)!.sha256,
+        start: match.start,
+        end: match.end,
+        ranges: match.ranges,
+        excerpt: match.excerpt,
+        line: match.line,
+        column: match.column,
+      }));
+    };
+    for (const query of ["😀命中", "今天 出去|回来", "aa", "尾部命中"]) {
+      assert.deepEqual(
+        normalize(api, await api.search({ ...keyword, query })),
+        normalize(shared, await shared.search({ ...keyword, query })),
+      );
+    }
+    const quote = "😀命中 A|B\r\n下一段";
+    assert.equal(
+      (await api.search({ ...keyword, query: quote, mode: "quote" })).total,
+      1,
+    );
+    assert.equal(
+      (await api.search({ ...keyword, contentId: book.id })).total,
+      2,
+    );
+    const single = createAPI(book.path);
+    assert.equal(single.getLibrary().books.length, 1);
+    assert.equal(single.getBook(single.getLibrary().books[0].id).text, body);
+    const alias = join(data.directory, "copy.seb");
+    Deno.copyFileSync(book.path, alias);
+    const duplicate = api.getLibrary().books.find((value) =>
+      value.id === book.id
+    )!;
+    assert.equal(api.getLibrary().books.length, 3);
+    assert.equal(duplicate.aliases.length, 1);
+    Deno.removeSync(alias);
+    const moved = join(data.directory, "renamed.seb");
+    Deno.renameSync(book.path, moved);
+    assert.equal(
+      api.getLibrary().books.find((value) => value.sha256 === book.sha256)?.id,
+      book.id,
+    );
+    assert.equal(api.getBook(book.id).text, body);
+    Deno.removeSync(moved);
+    api.getLibrary();
+    assert.throws(() => api.getBook(book.id), /missing/u);
+    for (const path of outputs.filter((path) => path !== book.path)) {
+      Deno.removeSync(path);
+    }
+    assert.equal(api.getLibrary().books.length, 0);
+    const invalid = join(data.directory, "invalid.seb");
+    Deno.copyFileSync(data.database, invalid);
+    assert.throws(
+      () => createAPI(invalid),
+      /Unsupported semantic ebook format/u,
+    );
+    assert.throws(() => api.getLibrary(), /Unsupported semantic ebook format/u);
+  } finally {
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("SEB multi-book semantic search embeds the query once and preserves global Top K", async () => {
+  const data = await fixture([
+    "第一本命中。".repeat(200),
+    "第二本命中。".repeat(200),
+  ]);
+  const mock = fakeOllama();
+  try {
+    const index = await openIndex(undefined, data.database);
+    try {
+      await semanticSearch(index, "构建");
+    } finally {
+      index.db.close();
+    }
+    const paths = exportSEB(data.database, data.directory);
+    const before = paths.map((path) => Deno.readFileSync(path));
+    const shared = createAPI(data.database);
+    const api = createAPI(data.directory);
+    const options: SearchOptions = { ...keyword, mode: "semantic", topK: 3 };
+    const expected = await shared.search(options);
+    mock.state.inputs.length = 0;
+    const actual = await api.search(options);
+    assert.equal(mock.state.inputs.length, 1);
+    assert.equal(mock.state.inputs[0].length, 1);
+    assert.equal(actual.total, 3);
+    const sharedBooks = shared.getLibrary().books;
+    const books = api.getLibrary().books;
+    assert.deepEqual(
+      actual.results.map((
+        match,
+      ) => [
+        books.find((book) => book.id === match.contentId)!.sha256,
+        match.start,
+        match.score,
+      ]),
+      expected.results.map((
+        match,
+      ) => [
+        sharedBooks.find((book) => book.id === match.contentId)!.sha256,
+        match.start,
+        match.score,
+      ]),
+    );
+    await assert.rejects(
+      () => api.search({ ...options, window: 2 }),
+      /cache is missing/u,
+    );
+    mock.state.digest = "different-model";
+    await assert.rejects(() => api.search(options), /cache is missing/u);
+    assert.deepEqual(paths.map((path) => Deno.readFileSync(path)), before);
+  } finally {
+    mock.restore();
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
 
 Deno.test("bookmark lookup finds literal multiline quotes across books after source changes", async () => {
   const quote = "😀原文 A|B\r\n下一段";
@@ -348,23 +614,8 @@ Deno.test("GUI whole-book transfer is bounded by UTF-8 bytes at 10 MiB", async (
 
 Deno.test("GUI semantic search embeds only the query and reports missing or stale caches", async () => {
   const data = await fixture(["这是缓存中的书籍。"]);
-  const originalFetch = globalThis.fetch;
-  let digest = "gui-test-digest";
-  let modelPresent = true;
-  const inputs: string[][] = [];
-  globalThis.fetch = (url, options) => {
-    if (String(url).endsWith("/api/tags")) {
-      return Promise.resolve(Response.json({
-        models: modelPresent ? [{ name: MODEL, digest }] : [],
-      }));
-    }
-    assert.ok(String(url).endsWith("/api/embed"));
-    const { input } = JSON.parse(String(options?.body));
-    inputs.push(input);
-    return Promise.resolve(Response.json({
-      embeddings: input.map(() => [1, ...new Array<number>(1023).fill(0)]),
-    }));
-  };
+  const mock = fakeOllama();
+  const { inputs } = mock.state;
   try {
     const api = createAPI(data.database);
     const options: SearchOptions = {
@@ -395,14 +646,14 @@ Deno.test("GUI semantic search embeds only the query and reports missing or stal
       () => api.search({ ...options, window: 2 }),
       /cache is missing/u,
     );
-    digest = "different-model";
+    mock.state.digest = "different-model";
     await assert.rejects(() => api.search(options), /cache is missing/u);
-    modelPresent = false;
+    mock.state.modelPresent = false;
     await assert.rejects(() => api.search(options), /Model .* is missing/u);
     assert.equal(inputs.length, 1);
     assert.deepEqual(Deno.readFileSync(data.database), cached);
   } finally {
-    globalThis.fetch = originalFetch;
+    mock.restore();
     Deno.removeSync(data.directory, { recursive: true });
   }
 });

@@ -1,15 +1,20 @@
-import { basename, resolve } from "node:path";
 import { Buffer } from "node:buffer";
 import {
   findOccurrences,
+  findTextOccurrences,
   type Index,
+  type IndexedSource,
   nearbyMatches,
-  openCachedIndex,
-  openDatabase,
   parseQuery,
   type TextRange,
 } from "../lsearch.ts";
-import { semanticSearch } from "../semantic.ts";
+import {
+  compareSemanticMatches,
+  prepareSemanticQuery,
+  type SemanticQuery,
+  semanticSearch,
+} from "../semantic.ts";
+import { createLibrary, type StoredBook } from "./library.ts";
 import {
   CLIENT_BOOK_LIMIT,
   PAGE_SIZE,
@@ -76,20 +81,21 @@ export interface SearchResult extends TextRange {
 }
 
 export function createAPI(database: string) {
-  const path = resolve(database);
-  // Validate before starting the UI, including the empty-database case.
-  openDatabase(path, true).close();
+  const library = createLibrary(database);
+  const { path } = library;
   let cachedBook:
     | { id: number; sha256: string; prepared: PreparedBook }
     | undefined;
 
-  function content(db: Index["db"], contentId: number) {
+  function content(db: Index["db"], book: StoredBook) {
     const row = db.prepare(`
       SELECT body, sha256 FROM content
-      WHERE id = ? AND EXISTS (
+      WHERE id = ? ${
+      book.seb ? "" : `AND EXISTS (
         SELECT 1 FROM source WHERE content_id = content.id
-      )
-    `).get(contentId);
+      )`
+    }
+    `).get(book.contentId);
     if (
       !row || typeof row.body !== "string" || typeof row.sha256 !== "string"
     ) {
@@ -100,32 +106,26 @@ export function createAPI(database: string) {
     return { text: row.body, sha256: row.sha256 };
   }
 
-  function read<T>(action: (index: Index) => T): T {
-    const index = openCachedIndex(path);
-    try {
-      return action(index);
-    } finally {
-      index.db.close();
-    }
-  }
-
   function preparedContent(contentId: number) {
     positiveInteger(contentId, "Book ID");
-    const db = openDatabase(path, true);
+    const stored = library.book(contentId);
+    const db = library.open(stored);
     try {
       const row = db.prepare(`
         SELECT sha256 FROM content
-        WHERE id = ? AND EXISTS (
+        WHERE id = ? ${
+        stored.seb ? "" : `AND EXISTS (
           SELECT 1 FROM source WHERE content_id = content.id
-        )
-      `).get(contentId);
+        )`
+      }
+      `).get(stored.contentId);
       if (!row || typeof row.sha256 !== "string") {
         throw new Error(
           "Book is missing from this database. Reload the library.",
         );
       }
       if (cachedBook?.id !== contentId || cachedBook.sha256 !== row.sha256) {
-        const book = content(db, contentId);
+        const book = content(db, stored);
         cachedBook = {
           id: contentId,
           sha256: book.sha256,
@@ -141,30 +141,31 @@ export function createAPI(database: string) {
   return {
     getLibrary(pageSize = PAGE_SIZE) {
       positiveInteger(pageSize, "Page size");
-      return read((index) => ({
+      return {
         path,
         pageSize,
-        books: index.sources.map((source) => {
-          const characters = Array.from(source.body).length;
+        books: library.refresh().map((book) => {
+          const { id, title, path, aliases, sha256, bytes, characters } = book;
           return {
-            id: source.id,
-            title: basename(source.path),
-            path: source.path,
-            aliases: source.aliases,
-            sha256: source.sha256,
-            bytes: Buffer.byteLength(source.body, "utf8"),
+            id,
+            title,
+            path,
+            aliases,
+            sha256,
+            bytes,
             characters,
             pages: Math.max(1, Math.ceil(characters / pageSize)),
           };
         }),
-      }));
+      };
     },
 
     getBook(contentId: number) {
       positiveInteger(contentId, "Book ID");
-      const db = openDatabase(path, true);
+      const stored = library.book(contentId);
+      const db = library.open(stored);
       try {
-        const book = content(db, contentId);
+        const book = content(db, stored);
         if (Buffer.byteLength(book.text, "utf8") > CLIENT_BOOK_LIMIT) {
           throw new Error(
             "Book exceeds the 10 MiB local-reading limit. Use paged reading.",
@@ -214,103 +215,145 @@ export function createAPI(database: string) {
       }
       const pageSize = options.pageSize ?? PAGE_SIZE;
       positiveInteger(pageSize, "Page size");
-      const index = openCachedIndex(path);
+      if (options.mode === "semantic") {
+        positiveInteger(options.window, "--window");
+        positiveInteger(options.topK, "--top-k");
+      }
+      const selected = options.contentId === undefined
+        ? library.books()
+        : [library.book(options.contentId)];
       const opened = performance.now();
-      try {
-        if (options.contentId !== undefined) {
-          index.sources = index.sources.filter((s) =>
-            s.id === options.contentId
-          );
-          if (!index.sources.length) {
-            throw new Error(
-              "Book is missing from this database. Reload the library.",
-            );
+      const matches: (TextRange & {
+        source: IndexedSource & { title: string };
+        occurrences?: TextRange[];
+        score?: number;
+      })[] = [];
+      let preparedQuery: SemanticQuery | undefined;
+      const query = options.mode === "quote"
+        ? [[options.query]]
+        : options.mode === "keyword"
+        ? parseQuery(options.query)
+        : undefined;
+      for (const stored of selected) {
+        const db = library.open(stored);
+        try {
+          const book = content(db, stored);
+          if (book.sha256 !== stored.sha256) {
+            throw new Error("书籍内容已更新，请刷新书库后重新搜索。");
           }
-        }
-        const matches: (TextRange & {
-          source: Index["sources"][number];
-          occurrences?: TextRange[];
-          score?: number;
-        })[] = [];
-        if (options.mode === "semantic") {
-          matches.push(
-            ...await semanticSearch(index, options.query, {
-              window: options.window,
-              topK: options.topK,
-              cachedOnly: true,
-            }),
-          );
-        } else {
-          const query = options.mode === "quote"
-            ? [[options.query]]
-            : parseQuery(options.query);
-          for (const source of index.sources) {
+          const source = {
+            id: stored.id,
+            title: stored.title,
+            path: stored.path,
+            aliases: stored.aliases,
+            sha256: book.sha256,
+            body: book.text,
+            reused: true,
+          };
+          if (options.mode === "semantic") {
+            if (!source.body.trim()) continue;
+            preparedQuery ??= await prepareSemanticQuery(
+              options.query,
+              options.window,
+              true,
+            );
+            matches.push(
+              ...(await semanticSearch(
+                {
+                  db,
+                  path: stored.database,
+                  sources: [{ ...source, id: stored.contentId }],
+                },
+                options.query,
+                {
+                  window: options.window,
+                  topK: options.topK,
+                  cachedOnly: true,
+                  preparedQuery,
+                },
+              )).map((match) => ({ ...match, source })),
+            );
+          } else if (query) {
             matches.push(
               ...nearbyMatches(
-                findOccurrences(index.db, query, source.id),
+                stored.seb
+                  ? findTextOccurrences(source.body, query)
+                  : findOccurrences(db, query, stored.contentId),
                 query.length,
               ).map((match) => ({ ...match, source })),
             );
           }
+        } finally {
+          db.close();
         }
-        const searched = performance.now();
-        const pageMatches = matches.slice(
-          options.offset,
-          options.offset + RESULTS_PER_PAGE,
-        );
-        const positions = new Map<number, ReturnType<typeof searchLocations>>();
-        for (const { source } of pageMatches) {
-          if (!positions.has(source.id)) {
-            positions.set(
-              source.id,
-              searchLocations(
-                source.body,
-                pageMatches.filter((match) => match.source.id === source.id)
-                  .flatMap((
-                    { start },
-                  ) => [Math.max(0, start - 30), start, start + 150]),
-              ),
-            );
-          }
-        }
-        const results = pageMatches.map((match): SearchResult => {
-          const { source } = match;
-          const points = positions.get(source.id)!;
-          const { line, column } = points.get(match.start)!;
-          return {
-            contentId: source.id,
-            title: basename(source.path),
-            path: source.path,
-            start: match.start,
-            end: match.end,
-            page: pageForOffset(match.start, pageSize),
-            line,
-            column,
-            excerpt: source.body.slice(
-              points.get(Math.max(0, match.start - 30))!.unit,
-              points.get(match.start + 150)!.unit,
-            ),
-            ranges: (match.occurrences ?? [match]).map(({ start, end }) => ({
-              start,
-              end,
-            })),
-            score: match.score,
-          };
-        });
-        return {
-          results,
-          total: matches.length,
-          offset: options.offset,
-          limit: RESULTS_PER_PAGE,
-          timings: {
-            indexMs: opened - started,
-            searchMs: searched - opened,
-            summaryMs: performance.now() - searched,
-          },
-        };
-      } finally {
-        index.db.close();
       }
+      if (options.mode === "semantic") {
+        matches.sort((a, b) => {
+          if (a.score === undefined || b.score === undefined) {
+            throw new Error("Semantic results must include similarity scores.");
+          }
+          return compareSemanticMatches(
+            { ...b, score: b.score },
+            { ...a, score: a.score },
+          );
+        });
+        matches.splice(options.topK);
+      }
+      const searched = performance.now();
+      const pageMatches = matches.slice(
+        options.offset,
+        options.offset + RESULTS_PER_PAGE,
+      );
+      const positions = new Map<number, ReturnType<typeof searchLocations>>();
+      for (const { source } of pageMatches) {
+        if (!positions.has(source.id)) {
+          positions.set(
+            source.id,
+            searchLocations(
+              source.body,
+              pageMatches.filter((match) => match.source.id === source.id)
+                .flatMap((
+                  { start },
+                ) => [Math.max(0, start - 30), start, start + 150]),
+            ),
+          );
+        }
+      }
+      const results = pageMatches.map((match): SearchResult => {
+        const { source } = match;
+        const points = positions.get(source.id)!;
+        const { line, column } = points.get(match.start)!;
+        return {
+          contentId: source.id,
+          title: source.title,
+          path: source.path,
+          start: match.start,
+          end: match.end,
+          page: pageForOffset(match.start, pageSize),
+          line,
+          column,
+          excerpt: source.body.slice(
+            points.get(Math.max(0, match.start - 30))!.unit,
+            points.get(match.start + 150)!.unit,
+          ),
+          ranges: (match.occurrences ?? [match]).map(({ start, end }) => ({
+            start,
+            end,
+          })),
+          score: match.score,
+        };
+      });
+      return {
+        results,
+        total: matches.length,
+        offset: options.offset,
+        limit: RESULTS_PER_PAGE,
+        timings: {
+          indexMs: opened - started,
+          searchMs: searched - opened,
+          summaryMs: performance.now() - searched,
+        },
+      };
     },
   };
 }
