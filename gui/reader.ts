@@ -4,6 +4,46 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export function readingCharacters(
+  text: string,
+  compact = false,
+  headings: readonly TextRange[] = [],
+) {
+  const characters = Array.from(text);
+  const result: {
+    value: string;
+    start: number;
+    end: number;
+    separator: boolean;
+  }[] = [];
+  for (let start = 0; start < characters.length;) {
+    let end = start + 1;
+    if (compact && /\s/u.test(characters[start])) {
+      let paragraph = /[\r\n\u2028\u2029]/u.test(characters[start]);
+      while (end < characters.length && /\s/u.test(characters[end])) {
+        paragraph ||= /[\r\n\u2028\u2029]/u.test(characters[end]);
+        end++;
+      }
+      if (paragraph && result.length && end < characters.length) {
+        const headingBoundary = headings.some((range) =>
+          (range.start >= start && range.start <= end) ||
+          (range.end >= start && range.end <= end)
+        );
+        result.push({
+          value: headingBoundary ? "\n" : "■",
+          start,
+          end,
+          separator: !headingBoundary,
+        });
+      }
+    } else {
+      result.push({ value: characters[start], start, end, separator: false });
+    }
+    start = end;
+  }
+  return result;
+}
+
 export function positiveInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`${name} must be a positive safe integer.`);

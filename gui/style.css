@@ -109,6 +109,52 @@ h1 span {
   flex: 1;
   width: 0;
 }
+.query-row > button {
+  flex-shrink: 0;
+}
+.search-history {
+  width: min(520px, calc(100vw - 32px));
+  max-height: 70dvh;
+  padding: 16px;
+  border: 1px solid #d5dad3;
+  border-radius: 10px;
+  color: inherit;
+  background: #f9f9f3;
+}
+.search-history[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.search-history::backdrop {
+  background: #0005;
+}
+.search-history header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.search-history h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.search-history button {
+  font-size: 12px;
+}
+.history-items {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.history-items button {
+  flex-shrink: 0;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .search-form > .hint {
   white-space: nowrap;
   overflow: hidden;
@@ -257,6 +303,35 @@ h1 span {
   display: flex;
   flex-direction: column;
 }
+.reader-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid #dedfd5;
+  background: #f8f6ef;
+  font-size: 12px;
+}
+.reader-settings label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.reader-settings input,
+.reader-settings button {
+  padding: 4px 6px;
+}
+#reader-font {
+  width: 150px;
+}
+#reader-font-size {
+  width: 58px;
+}
+.paragraph-separator {
+  color: #2675c9;
+  text-shadow: none;
+}
 .reading-area {
   flex: 1;
   min-height: 0;
@@ -353,9 +428,6 @@ mark {
   }
   .reading-area {
     padding: 18px 24px;
-  }
-  .page-text {
-    font-size: 17px;
   }
   .reader-footer {
     padding-inline: 12px;

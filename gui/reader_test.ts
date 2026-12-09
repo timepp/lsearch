@@ -5,11 +5,81 @@ import {
   offsetForProgress,
   pageForOffset,
   prepareBook,
+  readingCharacters,
   searchStart,
   sliceExcerpt,
   slicePage,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("compact text removes whitespace and maps paragraph markers to original Unicode offsets", () => {
+  const text = " \t书😀 名\r\n \r\n　第一章\t起始\u2028正文\u2029末尾 \n";
+  const original = Array.from(text);
+  const compact = readingCharacters(text, true);
+  assert.equal(
+    compact.map((character) => character.value).join(""),
+    "书😀名■第一章起始■正文■末尾",
+  );
+  assert.deepEqual(
+    compact.filter((character) => character.separator).map(({ start, end }) =>
+      original.slice(start, end).join("")
+    ),
+    ["\r\n \r\n　", "\u2028", "\u2029"],
+  );
+  for (const character of compact.filter((character) => !character.separator)) {
+    assert.equal(
+      original.slice(character.start, character.end).join(""),
+      character.value,
+    );
+  }
+  assert.equal(
+    readingCharacters(text).map((character) => character.value).join(""),
+    text,
+  );
+  assert.deepEqual(readingCharacters(" \t\r\n　", true), []);
+  assert.deepEqual(readingCharacters("", true), []);
+  assert.deepEqual(readingCharacters("😀", true), [{
+    value: "😀",
+    start: 0,
+    end: 1,
+    separator: false,
+  }]);
+});
+
+Deno.test("compact text keeps Markdown and chapter headings on separate lines", () => {
+  const text =
+    "开头正文。\r\n\r\n## 第一节\r\n　段 内😀。\n\n第一章 起始\n章内 正文。\n普通续行。\n# 尾声\n结束。";
+  const book = prepareBook(text);
+  const compact = readingCharacters(text, true, book.headings);
+  assert.equal(
+    compact.map((character) => character.value).join(""),
+    "开头正文。\n##第一节\n段内😀。\n第一章起始\n章内正文。■普通续行。\n#尾声\n结束。",
+  );
+  assert.equal(compact.filter((character) => character.separator).length, 1);
+  const original = Array.from(text);
+  for (
+    const character of compact.filter((character) => character.value === "\n")
+  ) {
+    assert.equal(character.separator, false);
+    assert.match(
+      original.slice(character.start, character.end).join(""),
+      /[\r\n]/u,
+    );
+  }
+  const start = original.indexOf("段");
+  const excerpt = sliceExcerpt(book, 1, start, original.length);
+  assert.equal(
+    readingCharacters(
+      excerpt.text,
+      true,
+      excerpt.headings.map((range) => ({
+        start: range.start - excerpt.start,
+        end: range.end - excerpt.start,
+      })),
+    ).map((character) => character.value).join(""),
+    "段内😀。\n第一章起始\n章内正文。■普通续行。\n#尾声\n结束。",
+  );
+});
 
 Deno.test("viewport boundaries handle uneven lines and exact fitting edges", () => {
   const bottoms = [19, 19, 57, 57, 95, 133, 133];

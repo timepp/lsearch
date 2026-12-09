@@ -26,9 +26,10 @@ document.body.innerHTML = `
       <button id="refresh" class="quiet" title="重新读取数据库缓存">刷新</button>
     </header>
     <p id="database" class="database">正在打开书库…</p>
-    <form id="search-form" class="search-form">
+    <form id="search-form" class="search-form" autocomplete="off">
       <div class="query-row">
-        <input id="query" type="search" aria-label="搜索书中内容" required placeholder="关键词，或描述想寻找的情节">
+        <input id="query" type="search" autocomplete="off" aria-label="搜索书中内容" required placeholder="关键词，或描述想寻找的情节">
+        <button id="history-button" type="button" aria-haspopup="dialog" aria-controls="search-history">历史</button>
         <button id="search-button" class="primary" type="submit">搜索</button>
       </div>
       <div class="form-row">
@@ -64,6 +65,21 @@ document.body.innerHTML = `
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
   </aside>
   <main id="reader" class="reader" aria-label="书籍阅读区">
+    <form id="reader-settings" class="reader-settings" aria-label="阅读设置">
+      <label>字体 <input id="reader-font" list="reader-fonts" value="QingYuan" required aria-label="正文字体"></label>
+      <datalist id="reader-fonts">
+        <option value="QingYuan"></option>
+        <option value="Microsoft YaHei"></option>
+        <option value="SimSun"></option>
+        <option value="KaiTi"></option>
+        <option value="FangSong"></option>
+        <option value="Noto Serif SC"></option>
+        <option value="Source Han Serif SC"></option>
+      </datalist>
+      <label>字号 <input id="reader-font-size" type="number" min="12" max="40" step="1" value="19" required aria-label="正文字号">px</label>
+      <label><input id="reader-compact" type="checkbox">紧凑模式</label>
+      <button type="submit">应用</button>
+    </form>
     <div id="reading-area" class="reading-area">
       <article id="page-text" class="page-text" aria-label="书籍正文">
         <div class="welcome"><span>书中有你想找的答案。</span><p>关键词检索 · 语义搜索 · 本地缓存阅读</p></div>
@@ -80,6 +96,13 @@ document.body.innerHTML = `
       <p id="page-info" class="hint">按需显示当前文字 · 按全文字符比例跳转</p>
     </footer>
   </main>
+  <dialog id="search-history" class="search-history" aria-labelledby="history-title">
+    <header>
+      <h2 id="history-title">搜索历史</h2>
+      <button id="history-close" type="button">关闭</button>
+    </header>
+    <div id="history-items" class="history-items"></div>
+  </dialog>
 `;
 
 function element<T extends HTMLElement>(id: string, type: new () => T): T {
@@ -96,6 +119,9 @@ const mode = element("mode", HTMLSelectElement);
 const scope = element("scope", HTMLSelectElement);
 const bookFilter = element("book-filter", HTMLInputElement);
 const searchButton = element("search-button", HTMLButtonElement);
+const historyDialog = element("search-history", HTMLDialogElement);
+const historyItems = element("history-items", HTMLDivElement);
+const searchHistoryKey = "lsearch.search.history";
 const previous = element("previous", HTMLButtonElement);
 const next = element("next", HTMLButtonElement);
 const progress = element("progress", HTMLInputElement);
@@ -117,7 +143,7 @@ let cachedBook:
   | { id: number; sha256: string; prepared: PreparedBook }
   | undefined;
 
-async function run(action: () => Promise<void>): Promise<void> {
+async function run(action: () => void | Promise<void>): Promise<void> {
   notice.textContent = "";
   notice.classList.remove("error");
   notice.setAttribute("role", "status");
@@ -129,6 +155,21 @@ async function run(action: () => Promise<void>): Promise<void> {
     notice.classList.add("error");
     notice.setAttribute("role", "alert");
   }
+}
+
+function readSearchHistory(): string[] {
+  const stored = localStorage.getItem(searchHistoryKey);
+  if (stored === null) return [];
+  const history: unknown = JSON.parse(stored);
+  if (
+    !Array.isArray(history) ||
+    !history.every((entry): entry is string =>
+      typeof entry === "string" && entry.trim().length > 0
+    )
+  ) {
+    throw new Error("保存的搜索历史无效，请检查 localStorage 中的搜索历史。");
+  }
+  return history;
 }
 
 function tab(name: "books" | "results"): void {
@@ -338,6 +379,15 @@ async function search(options: SearchOptions): Promise<void> {
   searchButton.textContent = "搜索中…";
   tab("results");
   try {
+    if (!options.query.trim()) throw new Error("请输入搜索内容。");
+    const history = readSearchHistory();
+    localStorage.setItem(
+      searchHistoryKey,
+      JSON.stringify([
+        options.query,
+        ...history.filter((entry) => entry !== options.query),
+      ]),
+    );
     const response = await api.search(options);
     const received = performance.now();
     lastSearch = { options: { ...options }, limit: response.limit };
@@ -434,6 +484,26 @@ element("books-tab", HTMLButtonElement).onclick = () => tab("books");
 element("results-tab", HTMLButtonElement).onclick = () => tab("results");
 bookFilter.oninput = renderBooks;
 element("refresh", HTMLButtonElement).onclick = () => void run(loadLibrary);
+element("history-button", HTMLButtonElement).onclick = () =>
+  void run(() => {
+    const history = readSearchHistory();
+    historyItems.replaceChildren();
+    for (const entry of history) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = entry;
+      button.onclick = () => {
+        query.value = entry;
+        historyDialog.close();
+        query.focus();
+      };
+      historyItems.append(button);
+    }
+    if (!history.length) historyItems.textContent = "暂无搜索历史。";
+    historyDialog.showModal();
+  });
+element("history-close", HTMLButtonElement).onclick = () =>
+  historyDialog.close();
 mode.onchange = () => {
   const semantic = mode.value === "semantic";
   element("semantic-options", HTMLDivElement).hidden = !semantic;
@@ -511,6 +581,7 @@ progress.oninput = () => {
 progress.onchange = seekProgress;
 document.addEventListener("keydown", (event) => {
   if (
+    historyDialog.open ||
     event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
     (event.target instanceof HTMLElement &&
       event.target.closest(
@@ -528,14 +599,64 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-await run(async () => {
-  await document.fonts.ready;
-  await loadLibrary();
-});
 let resizeTimer: ReturnType<typeof setTimeout>;
 function scheduleResize(): void {
   clearTimeout(resizeTimer);
+  if (!readingBook || !currentPage) return;
   resizeTimer = setTimeout(() => void run(resizePages), 120);
 }
+const readerSettings = element("reader-settings", HTMLFormElement);
+const readerSettingsKey = "lsearch.reader.settings";
+async function applyReaderSettings(persist = true): Promise<void> {
+  if (!readerSettings.reportValidity()) return;
+  const font = element("reader-font", HTMLInputElement).value.trim();
+  if (!font) throw new Error("请输入正文字体名称。");
+  const fontSize = element("reader-font-size", HTMLInputElement).valueAsNumber;
+  const compact = element("reader-compact", HTMLInputElement).checked;
+  if (persist) {
+    localStorage.setItem(
+      readerSettingsKey,
+      JSON.stringify({ font, fontSize, compact }),
+    );
+  }
+  article.style.fontFamily = `${
+    JSON.stringify(font)
+  }, "Noto Serif SC", "Source Han Serif SC", SimSun, serif`;
+  article.style.fontSize = `${fontSize}px`;
+  reader.compact = compact;
+  clearTimeout(resizeTimer);
+  await resizePages();
+}
+readerSettings.onchange = () => void run(() => applyReaderSettings());
+readerSettings.onsubmit = (event) => {
+  event.preventDefault();
+  void run(() => applyReaderSettings());
+};
 new ResizeObserver(scheduleResize).observe(article);
 document.fonts.addEventListener("loadingdone", scheduleResize);
+
+await run(async () => {
+  await loadLibrary();
+  const stored = localStorage.getItem(readerSettingsKey);
+  if (stored !== null) {
+    const settings: unknown = JSON.parse(stored);
+    if (
+      typeof settings !== "object" || settings === null ||
+      !("font" in settings) || typeof settings.font !== "string" ||
+      !settings.font.trim() ||
+      !("fontSize" in settings) || typeof settings.fontSize !== "number" ||
+      !Number.isInteger(settings.fontSize) ||
+      settings.fontSize < 12 || settings.fontSize > 40 ||
+      !("compact" in settings) || typeof settings.compact !== "boolean"
+    ) {
+      throw new Error("保存的阅读设置无效，请重新选择字体、字号和模式。");
+    }
+    element("reader-font", HTMLInputElement).value = settings.font;
+    element("reader-font-size", HTMLInputElement).value = String(
+      settings.fontSize,
+    );
+    element("reader-compact", HTMLInputElement).checked = settings.compact;
+    await applyReaderSettings(false);
+  }
+  await document.fonts.ready;
+});
