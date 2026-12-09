@@ -14,14 +14,139 @@ import {
   personNameRanges,
   prepareBook,
   readingCharacters,
+  ReadingPacer,
+  ReadingScrollMotion,
   searchStart,
   sliceExcerpt,
   slicePage,
+  validateAutoReadingSettings,
   validateBackgroundSettings,
   validateBookmarks,
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("automatic reading accepts page and scroll modes with adjustable positive integer speeds", () => {
+  for (const mode of ["page", "scroll"]) {
+    for (const speed of [1, 300, 1200]) {
+      assert.deepEqual(validateAutoReadingSettings({ mode, speed }), {
+        mode,
+        speed,
+      });
+    }
+  }
+  for (
+    const invalid of [
+      null,
+      {},
+      { mode: "other", speed: 300 },
+      ...[0, -1, 3.5, NaN, Infinity, "300"].map((speed) => ({
+        mode: "page",
+        speed,
+      })),
+    ]
+  ) {
+    assert.throws(() => validateAutoReadingSettings(invalid), /自动阅读设置/u);
+  }
+});
+
+Deno.test("automatic page pacing respects speed changes, exact page duration and paused time", () => {
+  const pacer = new ReadingPacer();
+  pacer.reset(10);
+  assert.deepEqual(pacer.advance(0, 300), {
+    characters: 0,
+    elapsed: 0,
+    pageFinished: false,
+  });
+  for (let time = 100; time < 2000; time += 100) {
+    assert.equal(pacer.advance(time, 300).pageFinished, false);
+  }
+  assert.equal(pacer.advance(2000, 300).pageFinished, true);
+  pacer.reset(2);
+  assert.equal(pacer.advance(10_000, 300).characters, 0);
+  assert.equal(pacer.advance(10_100, 300).characters, 0.5);
+  assert.equal(pacer.advance(10_200, 600).characters, 1);
+  assert.equal(pacer.advance(10_300, 300).pageFinished, true);
+  pacer.reset(100);
+  assert.equal(pacer.advance(1_000_000, 300).characters, 0);
+  assert.equal(pacer.advance(2_000_000, 300).characters, 1.25);
+  pacer.reset(0);
+  pacer.advance(0, 600);
+  assert.equal(pacer.advance(100, 600).pageFinished, true);
+});
+
+Deno.test("automatic scrolling eases toward the selected speed independently of frame rate", () => {
+  const lines = Array.from({ length: 30 }, (_, index) => ({
+    top: index * 40,
+    characters: 10,
+  }));
+  const simulate = (elapsed: number) => {
+    const motion = new ReadingScrollMotion();
+    let shift = 0;
+    for (let time = 0; time < 10_000; time += elapsed) {
+      shift = motion.advance(
+        lines,
+        shift,
+        elapsed * 300 / 60_000,
+        elapsed,
+        1000,
+      );
+    }
+    return { motion, shift };
+  };
+  const fine = simulate(20);
+  const coarse = simulate(100);
+  assert.ok(Math.abs(fine.shift - coarse.shift) < 0.0001);
+  assert.ok(fine.shift > 170 && fine.shift < 180);
+  const step = fine.motion.advance(lines, fine.shift, 0.1, 20, 1000) -
+    fine.shift;
+  assert.ok(Math.abs(step / 0.02 - 20) < 0.03);
+  const adjusted = fine.motion.advance(lines, fine.shift, 0.2, 20, 1000) -
+    fine.shift;
+  assert.ok(adjusted > step && adjusted < step * 1.02);
+});
+
+Deno.test("short and blank lines change scrolling velocity gradually instead of jumping", () => {
+  const lines = Array.from({ length: 20 }, (_, index) => ({
+    top: index * 40,
+    characters: index === 0 ? 40 : 0,
+  }));
+  const motion = new ReadingScrollMotion();
+  for (let index = 0; index < 120; index++) {
+    motion.advance(lines, 39, 0.5, 100, 700);
+  }
+  const before = motion.advance(lines, 39, 0.08, 16, 700) - 39;
+  const after = motion.advance(lines, 40, 0.08, 16, 700) - 40;
+  assert.ok(before > 0);
+  assert.ok(after > before && after < before * 1.1);
+  assert.ok(after < 0.5);
+});
+
+Deno.test("scroll continuation preserves velocity and stops at the final viewport", () => {
+  const lines = Array.from({ length: 20 }, (_, index) => ({
+    top: index * 40,
+    characters: index % 2 ? 20 : 10,
+  }));
+  const original = new ReadingScrollMotion();
+  const continued = new ReadingScrollMotion();
+  for (let index = 0; index < 20; index++) {
+    original.advance(lines, 65, 0.5, 100, 700);
+    continued.advance(lines, 65, 0.5, 100, 700);
+  }
+  const rebased = lines.slice(1).map((line) => ({
+    ...line,
+    top: line.top - 40,
+  }));
+  const next = original.advance(lines, 65, 0.1, 20, 700) - 40;
+  assert.ok(
+    Math.abs(next - continued.advance(rebased, 25, 0.1, 20, 660)) < 0.0001,
+  );
+  assert.equal(continued.advance(rebased, 25, 0, 0, 660), 25);
+  assert.equal(continued.advance(rebased, 659.99, 10, 100, 660), 660);
+  assert.equal(continued.advance(rebased, 0, 1, 100, 0), 0);
+  continued.reset();
+  assert.ok(continued.advance(rebased, 25, 0.1, 20, 660) < next);
+});
 
 Deno.test("bookmarks restore quotes and optional notes independently of source locations", () => {
   const bookmarks = [

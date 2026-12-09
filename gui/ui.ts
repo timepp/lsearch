@@ -10,11 +10,13 @@ import type {
   SearchResult,
 } from "./api.ts";
 import {
+  type AutoReadingSettings,
   BACKGROUND_GRADIENT_DIRECTIONS,
   type Bookmark,
   type Chapter,
   chapterIndexAtOffset,
   CLIENT_BOOK_LIMIT,
+  DEFAULT_AUTO_READING,
   DEFAULT_BACKGROUND_SETTINGS,
   formatPersonNames,
   offsetForProgress,
@@ -22,8 +24,10 @@ import {
   personNameRanges,
   prepareBook,
   type PreparedBook,
+  ReadingPacer,
   searchStart,
   sliceExcerpt,
+  validateAutoReadingSettings,
   validateBookmarks,
   validatePersonNames,
 } from "./reader.ts";
@@ -102,6 +106,16 @@ document.body.innerHTML = `
       <button type="submit">应用</button>
       <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
       <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
+    </form>
+    <form id="auto-reading-settings" class="reader-settings" aria-label="自动阅读设置">
+      <label>自动阅读
+        <select id="auto-reading-mode" aria-label="自动阅读模式">
+          <option value="page">翻页</option>
+          <option value="scroll">滚动</option>
+        </select>
+      </label>
+      <label>速度 <input id="auto-reading-speed" type="number" min="1" step="1" value="${DEFAULT_AUTO_READING.speed}" required aria-label="自动阅读速度">字/分钟</label>
+      <button id="auto-reading-toggle" type="button" aria-pressed="false" disabled>开始自动阅读</button>
     </form>
     <div id="reading-area" class="reading-area">
       <div id="reading-background" class="reading-background" aria-hidden="true">
@@ -275,6 +289,16 @@ const resultsPrev = element("results-prev", HTMLButtonElement);
 const resultsNext = element("results-next", HTMLButtonElement);
 const article = element("page-text", HTMLElement);
 const reader = new ViewportReader(article);
+const autoReadingForm = element("auto-reading-settings", HTMLFormElement);
+const autoReadingMode = element("auto-reading-mode", HTMLSelectElement);
+const autoReadingSpeed = element("auto-reading-speed", HTMLInputElement);
+const autoReadingToggle = element("auto-reading-toggle", HTMLButtonElement);
+const autoReadingKey = "lsearch.reader.auto";
+let autoReadingSettings: AutoReadingSettings = { ...DEFAULT_AUTO_READING };
+let autoReadingRunning = false;
+let autoReadingFrame: number | undefined;
+let autoReadingGeneration = 0;
+const autoReadingPacer = new ReadingPacer();
 const selectionToolbar = element("selection-toolbar", HTMLDivElement);
 let selectedText: { book: Book; text: string } | undefined;
 let library: Library | undefined;
@@ -553,6 +577,7 @@ function renderBooks(): void {
 function renderPageControls(): void {
   if (!currentPage || !readingBook) return;
   editPersonNames.disabled = false;
+  autoReadingToggle.disabled = readingBook.characters === 0;
   const page = currentPage;
   progress.disabled = false;
   progress.value =
@@ -574,6 +599,7 @@ async function navigate(
   offset: number,
   match?: SearchResult,
   backwards = false,
+  scrollShift?: number,
 ): Promise<boolean> {
   clearTimeout(progressTimer);
   hideSelectionToolbar();
@@ -625,7 +651,16 @@ async function navigate(
   }
   const people = await namesForExcerpt(book, response);
   if (request !== navigationRequest) return false;
-  currentPage = reader.show(response, match?.ranges ?? [], backwards, people);
+  currentPage = reader.show(
+    response,
+    match?.ranges ?? [],
+    backwards,
+    people,
+    scrollShift === undefined ? undefined : {
+      shift: scrollShift,
+      hasMore: response.end < book.characters,
+    },
+  );
   readingBook = book;
   readingChapters = bookChapters;
   selectedMatch = match;
@@ -648,10 +683,15 @@ async function openBook(
   offset: number,
   match?: SearchResult,
 ): Promise<void> {
+  pauseAutoReading();
   if (await navigate(book, offset, match)) previousStarts = [];
 }
 
-async function changePage(backwards: boolean): Promise<void> {
+async function changePage(
+  backwards: boolean,
+  automatic = false,
+): Promise<void> {
+  if (!automatic) pauseAutoReading();
   const page = currentPage;
   const book = readingBook;
   if (!page || !book) return;
@@ -673,12 +713,170 @@ async function changePage(backwards: boolean): Promise<void> {
 }
 
 async function resizePages(): Promise<void> {
+  pauseAutoReading();
   if (readingBook && currentPage) {
     if (await navigate(readingBook, currentPage.start, selectedMatch)) {
       previousStarts = [];
     }
   }
 }
+
+function pauseAutoReading(): void {
+  if (autoReadingRunning) ++navigationRequest;
+  autoReadingRunning = false;
+  ++autoReadingGeneration;
+  if (autoReadingFrame !== undefined) cancelAnimationFrame(autoReadingFrame);
+  autoReadingFrame = undefined;
+  autoReadingPacer.reset();
+  autoReadingToggle.textContent = "开始自动阅读";
+  autoReadingToggle.setAttribute("aria-pressed", "false");
+}
+
+function scheduleAutoReading(generation: number): void {
+  autoReadingFrame = requestAnimationFrame((timestamp) => {
+    autoReadingFrame = undefined;
+    void advanceAutoReading(timestamp, generation).catch((error) => {
+      if (generation === autoReadingGeneration) pauseAutoReading();
+      void run(() => {
+        throw error;
+      });
+    });
+  });
+}
+
+async function advanceAutoReading(
+  timestamp: number,
+  generation: number,
+): Promise<void> {
+  if (!autoReadingRunning || generation !== autoReadingGeneration) return;
+  const book = readingBook;
+  const page = currentPage;
+  if (!book || !page) {
+    pauseAutoReading();
+    return;
+  }
+  const { characters, elapsed, pageFinished } = autoReadingPacer.advance(
+    timestamp,
+    autoReadingSettings.speed,
+  );
+  let done = false;
+  if (autoReadingSettings.mode === "page") {
+    if (pageFinished) {
+      done = page.end === book.characters;
+      if (!done) {
+        await changePage(false, true);
+        if (!autoReadingRunning || generation !== autoReadingGeneration) return;
+        autoReadingPacer.reset(reader.readingLength);
+      }
+    }
+  } else {
+    const update = reader.scroll(characters, elapsed);
+    if (update.page.start !== page.start || update.page.end !== page.end) {
+      currentPage = update.page;
+      previousStarts = [];
+      renderPageControls();
+      syncCurrentChapter();
+    }
+    done = update.done;
+    if (update.refill) {
+      await navigate(
+        book,
+        update.refill.start,
+        selectedMatch,
+        false,
+        update.refill.shift,
+      );
+      if (!autoReadingRunning || generation !== autoReadingGeneration) return;
+      autoReadingPacer.reset();
+    }
+  }
+  if (!autoReadingRunning || generation !== autoReadingGeneration) return;
+  if (done) {
+    pauseAutoReading();
+    notice.textContent = "已阅读到末尾。";
+  } else {
+    scheduleAutoReading(generation);
+  }
+}
+
+async function startAutoReading(): Promise<void> {
+  const book = readingBook;
+  const page = currentPage;
+  if (!book || !page || !book.characters) {
+    throw new Error("请先打开一本有正文的书籍。");
+  }
+  pauseAutoReading();
+  hideSelectionToolbar();
+  document.getSelection()?.removeAllRanges();
+  autoReadingRunning = true;
+  const generation = autoReadingGeneration;
+  autoReadingToggle.textContent = "暂停自动阅读";
+  autoReadingToggle.setAttribute("aria-pressed", "true");
+  try {
+    const needsRender = autoReadingSettings.mode !== "scroll" ||
+      !reader.scrolling;
+    if (
+      needsRender &&
+      !await navigate(
+        book,
+        page.start,
+        selectedMatch,
+        false,
+        autoReadingSettings.mode === "scroll" ? 0 : undefined,
+      )
+    ) return;
+    if (generation !== autoReadingGeneration) return;
+    previousStarts = [];
+    autoReadingPacer.reset(reader.readingLength);
+    scheduleAutoReading(generation);
+  } catch (error) {
+    if (generation === autoReadingGeneration) pauseAutoReading();
+    throw error;
+  }
+}
+
+async function applyAutoReadingSettings(): Promise<void> {
+  if (!autoReadingForm.reportValidity()) return;
+  const settings = validateAutoReadingSettings({
+    mode: autoReadingMode.value,
+    speed: autoReadingSpeed.valueAsNumber,
+  });
+  localStorage.setItem(autoReadingKey, JSON.stringify(settings));
+  const modeChanged = autoReadingSettings.mode !== settings.mode;
+  autoReadingSettings = settings;
+  if (modeChanged) await resizePages();
+}
+
+autoReadingForm.onchange = () => void run(applyAutoReadingSettings);
+autoReadingToggle.onclick = () => {
+  void run(async () => {
+    if (autoReadingRunning) {
+      pauseAutoReading();
+    } else {
+      if (!autoReadingForm.reportValidity()) return;
+      await applyAutoReadingSettings();
+      await startAutoReading();
+    }
+  });
+};
+autoReadingForm.onsubmit = (event) => {
+  event.preventDefault();
+  autoReadingToggle.click();
+};
+function pauseOnInteraction(event: Event): void {
+  if (
+    autoReadingRunning && event.target instanceof Node &&
+    !autoReadingForm.contains(event.target)
+  ) pauseAutoReading();
+}
+document.addEventListener("pointerdown", pauseOnInteraction, true);
+document.addEventListener("click", pauseOnInteraction, true);
+document.addEventListener("wheel", () => {
+  if (autoReadingRunning) pauseAutoReading();
+}, { passive: true });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pauseAutoReading();
+});
 
 async function openSearchResult(match: SearchResult): Promise<void> {
   const book = library?.books.find((book) => book.id === match.contentId);
@@ -785,6 +983,7 @@ async function search(options: SearchOptions): Promise<void> {
 }
 
 async function loadLibrary(): Promise<void> {
+  pauseAutoReading();
   library = await api.getLibrary();
   if (
     cachedBook &&
@@ -830,6 +1029,7 @@ async function loadLibrary(): Promise<void> {
       next.disabled =
       progress.disabled =
       editPersonNames.disabled =
+      autoReadingToggle.disabled =
         true;
     personEditor.close();
     progress.value = "0";
@@ -854,6 +1054,7 @@ bookFilter.oninput = renderBooks;
 element("refresh", HTMLButtonElement).onclick = () => void run(loadLibrary);
 document.addEventListener("selectionchange", () => {
   const selection = reader.selection();
+  if (selection && autoReadingRunning) pauseAutoReading();
   if (
     !readingBook || !selection || historyDialog.open || personEditor.open ||
     backgroundDialog.open || bookmarkEditor.open
@@ -1139,6 +1340,7 @@ function seekProgress(): void {
   });
 }
 progress.oninput = () => {
+  pauseAutoReading();
   ++navigationRequest;
   progressValue.value = `${progress.value}%`;
   progress.setAttribute("aria-valuetext", progressValue.value);
@@ -1171,6 +1373,7 @@ let resizeTimer: ReturnType<typeof setTimeout>;
 function scheduleResize(): void {
   clearTimeout(resizeTimer);
   if (!readingBook || !currentPage) return;
+  pauseAutoReading();
   resizeTimer = setTimeout(() => void run(resizePages), 120);
 }
 const readerSettings = element("reader-settings", HTMLFormElement);
@@ -1206,6 +1409,12 @@ document.fonts.addEventListener("loadingdone", scheduleResize);
 await run(renderBookmarks);
 await run(async () => {
   await loadLibrary();
+  const autoSettings = localStorage.getItem(autoReadingKey);
+  if (autoSettings !== null) {
+    autoReadingSettings = validateAutoReadingSettings(JSON.parse(autoSettings));
+    autoReadingMode.value = autoReadingSettings.mode;
+    autoReadingSpeed.value = String(autoReadingSettings.speed);
+  }
   const stored = localStorage.getItem(readerSettingsKey);
   if (stored !== null) {
     const settings: unknown = JSON.parse(stored);

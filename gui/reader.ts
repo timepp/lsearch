@@ -4,6 +4,98 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export interface AutoReadingSettings {
+  mode: "page" | "scroll";
+  speed: number;
+}
+
+export const DEFAULT_AUTO_READING: Readonly<AutoReadingSettings> = {
+  mode: "page",
+  speed: 300,
+};
+
+export function validateAutoReadingSettings(
+  value: unknown,
+): AutoReadingSettings {
+  if (
+    typeof value !== "object" || value === null ||
+    !("mode" in value) || (value.mode !== "page" && value.mode !== "scroll") ||
+    !("speed" in value) || typeof value.speed !== "number" ||
+    !Number.isSafeInteger(value.speed) || value.speed <= 0
+  ) {
+    throw new Error(
+      "自动阅读设置无效：请选择翻页或滚动，速度须为正整数字/分钟。",
+    );
+  }
+  return { mode: value.mode, speed: value.speed };
+}
+
+export interface ReadingLine {
+  top: number;
+  characters: number;
+}
+
+export class ReadingPacer {
+  private timestamp: number | undefined;
+  private remaining = 1;
+
+  reset(characters = 1): void {
+    this.timestamp = undefined;
+    this.remaining = Math.max(1, characters);
+  }
+
+  advance(timestamp: number, speed: number) {
+    const elapsed = this.timestamp === undefined
+      ? 0
+      : Math.min(250, Math.max(0, timestamp - this.timestamp));
+    this.timestamp = timestamp;
+    const characters = elapsed * speed / 60_000;
+    this.remaining -= characters;
+    return { characters, elapsed, pageFinished: this.remaining <= 0 };
+  }
+}
+
+export class ReadingScrollMotion {
+  private velocity = 0;
+
+  reset(): void {
+    this.velocity = 0;
+  }
+
+  advance(
+    lines: readonly ReadingLine[],
+    shift: number,
+    characters: number,
+    elapsed: number,
+    maximum: number,
+  ): number {
+    if (elapsed <= 0 || characters <= 0 || shift >= maximum) {
+      return Math.min(shift, maximum);
+    }
+    const index = Math.max(
+      0,
+      findBoundary(lines.length, (index) => lines[index].top > shift) - 1,
+    );
+    const end = Math.min(index + 5, lines.length - 1);
+    let count = 0;
+    for (let line = index; line < end; line++) {
+      count += Math.max(1, lines[line].characters);
+    }
+    if (!count || lines[end].top <= lines[index].top) {
+      throw new Error("滚动阅读的行布局无效，请重新打开书籍。");
+    }
+    const seconds = elapsed / 1000;
+    const target = characters / seconds *
+      (lines[end].top - lines[index].top) / count;
+    const response = 1.2;
+    const blend = -Math.expm1(-seconds / response);
+    const distance = target * seconds +
+      (this.velocity - target) * response * blend;
+    this.velocity += (target - this.velocity) * blend;
+    return Math.min(maximum, shift + Math.max(0, distance));
+  }
+}
+
 export interface Bookmark {
   quote: string;
   note?: string;

@@ -400,6 +400,12 @@ h1 span {
 #reader-font-size {
   width: 58px;
 }
+#auto-reading-speed {
+  width: 85px;
+}
+.reader-settings select {
+  padding: 4px 6px;
+}
 .paragraph-separator {
   color: #2675c9;
   text-shadow: none;

@@ -5,12 +5,31 @@ import {
   MAX_RENDER_CHARACTERS,
   type PersonNameRange,
   readingCharacters,
+  type ReadingLine,
+  ReadingScrollMotion,
   viewportPageSize,
 } from "./reader.ts";
 
+export interface ScrollReadingOptions {
+  shift: number;
+  hasMore: boolean;
+}
+
+interface ScrollReadingUpdate {
+  page: TextRange;
+  refill?: { start: number; shift: number };
+  done: boolean;
+}
+
 export class ViewportReader {
   compact = false;
+  readingLength = 0;
   private readSelection?: (range: Range) => string | undefined;
+  private advanceScroll?: (
+    characters: number,
+    elapsed: number,
+  ) => ScrollReadingUpdate;
+  private readonly scrollMotion = new ReadingScrollMotion();
 
   constructor(private readonly viewport: HTMLElement) {}
 
@@ -42,13 +61,28 @@ export class ViewportReader {
     );
   }
 
+  scroll(characters: number, elapsed: number): ScrollReadingUpdate {
+    if (!this.advanceScroll) {
+      throw new Error("请先启动滚动阅读。");
+    }
+    return this.advanceScroll(characters, elapsed);
+  }
+
+  get scrolling(): boolean {
+    return this.advanceScroll !== undefined;
+  }
+
   show(
     excerpt: BookExcerpt,
     highlights: readonly TextRange[],
     backwards = false,
     people: readonly PersonNameRange[] = [],
+    scroll?: ScrollReadingOptions,
   ): TextRange {
     this.readSelection = undefined;
+    if (!scroll || !this.advanceScroll) this.scrollMotion.reset();
+    this.advanceScroll = undefined;
+    this.readingLength = 0;
     if (excerpt.end - excerpt.start > MAX_RENDER_CHARACTERS) {
       throw new Error("Reading excerpt exceeds the DOM rendering limit.");
     }
@@ -141,7 +175,17 @@ export class ViewportReader {
     this.viewport.replaceChildren(flow);
     this.viewport.scrollTop = 0;
     this.viewport.scrollLeft = 0;
-    if (!characters.length) return { start: excerpt.start, end: excerpt.end };
+    if (!characters.length) {
+      const page = { start: excerpt.start, end: excerpt.end };
+      if (scroll) {
+        this.advanceScroll = () => ({
+          page,
+          refill: scroll.hasMore ? { start: excerpt.end, shift: 0 } : undefined,
+          done: !scroll.hasMore,
+        });
+      }
+      return page;
+    }
 
     let visible: TextRange = { start: excerpt.start, end: excerpt.end };
     this.readSelection = (selection) => {
@@ -193,6 +237,82 @@ export class ViewportReader {
     if (this.viewport.clientHeight < 1 || this.viewport.clientWidth < 1) {
       throw new Error("阅读区域太小，请调整窗口大小。");
     }
+    const readingLength = (start: number, end: number) =>
+      characters.slice(start, end).filter((character) =>
+        !character.separator && character.value.trim().length > 0
+      ).length;
+    if (scroll) {
+      const box = flow.getBoundingClientRect();
+      const lineHeight = parseFloat(getComputedStyle(this.viewport).lineHeight);
+      const lines: (ReadingLine & { start: number })[] = [];
+      for (let start = 0; start < characters.length;) {
+        const first = range(start, start + 1).getBoundingClientRect();
+        const end = start + 1 + findBoundary(
+          characters.length - start - 1,
+          (index) =>
+            range(start + index + 1, start + index + 2)
+              .getBoundingClientRect().top >= first.bottom - 0.5,
+        );
+        lines.push({
+          top: Math.round((first.top - box.top) / lineHeight) * lineHeight,
+          start,
+          characters: readingLength(start, end),
+        });
+        start = end;
+      }
+      const height = Math.max(box.height, flow.scrollHeight);
+      lines.push({ top: height, start: characters.length, characters: 0 });
+      const maximum = Math.max(0, height - this.viewport.clientHeight);
+      let shift = Math.min(scroll.shift, maximum);
+      this.advanceScroll = (amount, elapsed) => {
+        shift = this.scrollMotion.advance(
+          lines,
+          shift,
+          amount,
+          elapsed,
+          maximum,
+        );
+        flow.style.transform = `translateY(-${shift}px)`;
+        const lineIndex = Math.max(
+          0,
+          findBoundary(lines.length, (index) => lines[index].top > shift) - 1,
+        );
+        const line = lines[lineIndex];
+        const end = Math.max(
+          line.start + 1,
+          findBoundary(
+            characters.length,
+            (index) =>
+              range(0, index + 1).getBoundingClientRect().bottom >
+                bounds.top + this.viewport.clientHeight + 0.5,
+          ),
+        );
+        visible = {
+          start: excerpt.start + characters[line.start].start,
+          end: end < characters.length
+            ? excerpt.start + characters[end].start
+            : excerpt.end,
+        };
+        let anchor = lineIndex;
+        while (
+          anchor > 0 &&
+          (characters[lines[anchor].start].separator ||
+            !characters[lines[anchor].start].value.trim())
+        ) anchor--;
+        const anchorStart = excerpt.start +
+          characters[lines[anchor].start].start;
+        const refill = scroll.hasMore && anchorStart > excerpt.start &&
+            maximum - shift <= this.viewport.clientHeight / 2
+          ? { start: anchorStart, shift: shift - lines[anchor].top }
+          : undefined;
+        return {
+          page: visible,
+          refill,
+          done: !scroll.hasMore && shift >= maximum,
+        };
+      };
+      return this.advanceScroll(0, 0).page;
+    }
     if (backwards) {
       const box = flow.getBoundingClientRect();
       const top = box.bottom - this.viewport.clientHeight;
@@ -214,6 +334,7 @@ export class ViewportReader {
         start: excerpt.start + (start ? characters[start].start : 0),
         end: excerpt.end,
       };
+      this.readingLength = readingLength(start, characters.length);
       return visible;
     }
     const end = Math.max(
@@ -232,6 +353,7 @@ export class ViewportReader {
         ? excerpt.start + characters[end].start
         : excerpt.end,
     };
+    this.readingLength = readingLength(0, end);
     return visible;
   }
 }
