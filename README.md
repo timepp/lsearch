@@ -62,6 +62,18 @@ deno task gui "D:\books\novel.seb"
 deno task gui "D:\books"
 ```
 
+Windows 下，在仓库目录运行以下脚本，为当前用户注册 `.seb` 文件关联：
+
+```powershell
+.\register-seb.ps1
+```
+
+注册后，双击 `.seb` 文件会通过 `deno task gui` 打开阅读器。 脚本使用当前 Deno
+和仓库的绝对路径，可通过 `.\register-seb.ps1 -WhatIf` 预览； 移动仓库或 Deno
+后重新运行脚本即可更新关联。注册使用当前用户权限。 Windows
+已保存其他默认应用时，在文件的“打开方式 → 选择其他应用”中选择 “Semantic Ebook
+(lsearch)”并设为默认应用。
+
 目录模式读取该目录下的 `.seb` 文件，点击“刷新”更新书籍列表；
 只有一本书时自动打开正文。相同内容合并展示，书籍 ID 在当前应用中保持稳定。
 已有共享数据库也可直接打开：
