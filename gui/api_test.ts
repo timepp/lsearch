@@ -44,6 +44,51 @@ async function fixture(bodies: string[]) {
   }
 }
 
+Deno.test("bookmark lookup finds literal multiline quotes across books after source changes", async () => {
+  const quote = "😀原文 A|B\r\n下一段";
+  const data = await fixture([
+    `前文${quote}后文${quote}`,
+    `另一份${quote}`,
+    "😀原文 A\r\n下一段",
+  ]);
+  try {
+    Deno.renameSync(data.files[0], join(data.directory, "renamed.txt"));
+    Deno.removeSync(data.files[1]);
+    const api = createAPI(data.database);
+    const response = await api.search({
+      ...keyword,
+      query: quote,
+      mode: "quote",
+    });
+    assert.equal(response.total, 3);
+    assert.equal(
+      new Set(response.results.map((match) => match.contentId)).size,
+      2,
+    );
+    for (const match of response.results) {
+      assert.equal(match.end - match.start, Array.from(quote).length);
+      assert.equal(
+        api.getExcerpt(match.contentId, match.start, match.end - match.start)
+          .text,
+        quote,
+      );
+      assert.deepEqual(match.ranges, [{ start: match.start, end: match.end }]);
+    }
+    assert.equal(
+      (await api.search({ ...keyword, query: "已消失的摘录", mode: "quote" }))
+        .total,
+      0,
+    );
+    assert.equal(
+      (await api.search({ ...keyword, query: quote, mode: "quote", offset: 2 }))
+        .results.length,
+      1,
+    );
+  } finally {
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
 Deno.test("GUI reads cached books and keyword hits without refreshing files or writing the DB", async () => {
   const body = "序".repeat(PAGE_SIZE - 1) + "😀命中\n" + "尾".repeat(PAGE_SIZE);
   const data = await fixture([body, body, "另一本命中"]);
@@ -210,6 +255,10 @@ Deno.test("GUI whole-book and cached server pages agree and invalidate changed c
     const loaded = api.getBook(book.id);
     assert.equal(loaded.sha256, book.sha256);
     const prepared = prepareBook(loaded.text);
+    assert.deepEqual(api.getChapters(book.id), {
+      chapters: prepared.chapters,
+      sha256: book.sha256,
+    });
     for (const start of [0, 2, 17, book.characters]) {
       assert.deepEqual(api.getExcerpt(book.id, start, 17), {
         ...sliceExcerpt(prepared, book.id, start, 17),
@@ -244,6 +293,12 @@ Deno.test("GUI whole-book and cached server pages agree and invalidate changed c
       sha256: "changed-content",
     });
     assert.equal(api.getBook(book.id).sha256, "changed-content");
+    assert.deepEqual(api.getChapters(book.id), {
+      chapters: [],
+      sha256: "changed-content",
+    });
+    assert.throws(() => api.getChapters(0), /Book ID/u);
+    assert.throws(() => api.getChapters(999999), /missing/u);
     assert.throws(() => api.getBook(999999), /missing/u);
   } finally {
     Deno.removeSync(data.directory, { recursive: true });
@@ -264,7 +319,11 @@ Deno.test("GUI whole-book transfer is bounded by UTF-8 bytes at 10 MiB", async (
     update.run("x".repeat(CLIENT_BOOK_LIMIT + 1), "over-limit", book.id);
     assert.throws(() => api.getBook(book.id), /10 MiB/u);
     const unicode = "中".repeat(Math.floor(CLIENT_BOOK_LIMIT / 3) + 1);
-    update.run(unicode, "unicode-over-limit", book.id);
+    update.run(
+      `${unicode}\n第一章 大书目录\n正文。`,
+      "unicode-over-limit",
+      book.id,
+    );
     assert.throws(() => api.getBook(book.id), /10 MiB/u);
     assert.equal(api.getPage(book.id, 2, 50).text, "中".repeat(50));
     assert.equal(api.getPage(book.id, 3, 50).text, "中".repeat(50));
@@ -273,6 +332,14 @@ Deno.test("GUI whole-book transfer is bounded by UTF-8 bytes at 10 MiB", async (
     assert.equal(excerpt.start, 37);
     assert.equal(excerpt.end, 120);
     assert.equal(excerpt.sha256, "unicode-over-limit");
+    assert.deepEqual(api.getChapters(book.id), {
+      chapters: [{
+        title: "第一章 大书目录",
+        start: unicode.length + 1,
+        level: 2,
+      }],
+      sha256: "unicode-over-limit",
+    });
   } finally {
     db.close();
     Deno.removeSync(data.directory, { recursive: true });

@@ -4,6 +4,36 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export interface Bookmark {
+  quote: string;
+  note?: string;
+}
+
+export function validateBookmarks(value: unknown): Bookmark[] {
+  if (!Array.isArray(value)) throw new Error("保存的书签格式无效。");
+  const quotes = new Set<string>();
+  return value.map((entry: unknown) => {
+    if (
+      typeof entry !== "object" || entry === null ||
+      !("quote" in entry) || typeof entry.quote !== "string" ||
+      !entry.quote.trim() || entry.quote !== entry.quote.trim() ||
+      ("note" in entry && typeof entry.note !== "string") ||
+      quotes.has(entry.quote)
+    ) {
+      throw new Error(
+        "保存的书签格式无效：摘录须为非空文字且唯一，注释须为文字。",
+      );
+    }
+    quotes.add(entry.quote);
+    return {
+      quote: entry.quote,
+      ...("note" in entry && typeof entry.note === "string"
+        ? { note: entry.note }
+        : {}),
+    };
+  });
+}
+
 export const BACKGROUND_GRADIENT_DIRECTIONS = [
   { value: "to top", label: "下 → 上" },
   { value: "to top right", label: "左下 → 右上" },
@@ -318,9 +348,27 @@ export function viewportPageSize(
 const chapterHeading =
   /^(?:(?:正文\s+)?第[0-9０-９一二三四五六七八九十百千万零〇两壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回卷部篇集].*|(?:序章|序言|前言|引子|楔子|序幕|终章|尾声|后记|番外)(?:[\s：:、].*)?|(?:chapter|book|part)\s+[0-9ivxlcdm]+\b.*|#{1,6}\s+\S.*|(?:书名|标题)[：:].+)$/iu;
 
+export interface Chapter {
+  title: string;
+  start: number;
+  level: number;
+}
+
+export function chapterIndexAtOffset(
+  chapters: readonly Chapter[],
+  offset: number,
+): number {
+  return findBoundary(
+    chapters.length,
+    (index) => chapters[index].start > offset,
+  ) -
+    1;
+}
+
 export function prepareBook(text: string) {
   const offsets = new Uint32Array(text.length + 1);
   const headings: TextRange[] = [];
+  const chapters: Chapter[] = [];
   let count = 0;
   let offset = 0;
   let firstText = -1;
@@ -330,8 +378,25 @@ export function prepareBook(text: string) {
       const line = text.slice(offsets[lineStart], offsets[lineEnd]).trim();
       const title = firstText >= lineStart && firstText < lineEnd &&
         !/[。！？!?；;，,]/u.test(line);
-      if (line && (title || chapterHeading.test(line))) {
+      const chapter = chapterHeading.test(line);
+      if (line && (title || chapter)) {
         headings.push({ start: lineStart, end: lineEnd });
+      }
+      if (chapter && !/^(?:书名|标题)[：:]/u.test(line)) {
+        const markdown = /^(#{1,6})\s+(.+?)(?:\s+#+)?$/u.exec(line);
+        const level = markdown
+          ? markdown[1].length
+          : /^(?:(?:正文\s+)?第[^章节回卷部篇集]+[卷部篇]|(?:book|part)\s)/iu
+              .test(line)
+          ? 1
+          : /^(?:正文\s+)?第[^章节回卷部篇集]+节/u.test(line)
+          ? 3
+          : 2;
+        chapters.push({
+          title: markdown ? markdown[2] : line,
+          start: lineStart,
+          level,
+        });
       }
     }
   }
@@ -347,7 +412,7 @@ export function prepareBook(text: string) {
   }
   offsets[count] = offset;
   addHeading(count);
-  return { text, offsets: offsets.subarray(0, count + 1), headings };
+  return { text, offsets: offsets.subarray(0, count + 1), headings, chapters };
 }
 
 export type PreparedBook = ReturnType<typeof prepareBook>;

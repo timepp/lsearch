@@ -55,7 +55,7 @@ function searchLocations(body: string, offsets: number[]) {
 
 export interface SearchOptions {
   query: string;
-  mode: "keyword" | "semantic";
+  mode: "keyword" | "semantic" | "quote";
   contentId?: number;
   window: number;
   topK: number;
@@ -176,6 +176,11 @@ export function createAPI(database: string) {
       }
     },
 
+    getChapters(contentId: number) {
+      const book = preparedContent(contentId);
+      return { chapters: book.prepared.chapters, sha256: book.sha256 };
+    },
+
     getPage(contentId: number, page: number, pageSize = PAGE_SIZE) {
       positiveInteger(page, "Page");
       positiveInteger(pageSize, "Page size");
@@ -198,7 +203,7 @@ export function createAPI(database: string) {
     async search(options: SearchOptions) {
       const started = performance.now();
       if (!options.query.trim()) throw new Error("请输入搜索内容。");
-      if (!["keyword", "semantic"].includes(options.mode)) {
+      if (!["keyword", "semantic", "quote"].includes(options.mode)) {
         throw new Error("Unknown search mode.");
       }
       if (!Number.isSafeInteger(options.offset) || options.offset < 0) {
@@ -236,7 +241,9 @@ export function createAPI(database: string) {
             }),
           );
         } else {
-          const query = parseQuery(options.query);
+          const query = options.mode === "quote"
+            ? [[options.query]]
+            : parseQuery(options.query);
           for (const source of index.sources) {
             matches.push(
               ...nearbyMatches(

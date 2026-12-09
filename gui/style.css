@@ -309,6 +309,40 @@ h1 span {
   background: #e9eee5;
   border-color: #d7e1d3;
 }
+.chapter-item {
+  display: block;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.bookmark-card {
+  border-bottom: 1px solid #e8e9e1;
+}
+.bookmark-card .list-item {
+  border-bottom: 0;
+}
+.bookmark-card strong,
+.bookmark-quote {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.bookmark-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 0 12px 10px;
+}
+.bookmark-actions button {
+  font-size: 11px;
+  padding: 4px 8px;
+}
+.bookmark-quote {
+  margin: 0;
+  padding: 10px;
+  border-left: 3px solid #648274;
+  max-height: 24dvh;
+  overflow: auto;
+  font-size: 13px;
+}
 .result-pager {
   display: flex;
   justify-content: space-between;

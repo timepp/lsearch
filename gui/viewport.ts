@@ -169,7 +169,7 @@ export class ViewportReader {
       const text = Array.from(excerpt.text).slice(sourceStart, sourceEnd).join(
         "",
       ).trim();
-      if (text && !/[\r\n\u2028\u2029]/u.test(text)) return text;
+      if (text) return text;
     };
 
     const point = (offset: number, end = false) => {

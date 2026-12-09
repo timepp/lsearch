@@ -11,6 +11,9 @@ import type {
 } from "./api.ts";
 import {
   BACKGROUND_GRADIENT_DIRECTIONS,
+  type Bookmark,
+  type Chapter,
+  chapterIndexAtOffset,
   CLIENT_BOOK_LIMIT,
   DEFAULT_BACKGROUND_SETTINGS,
   formatPersonNames,
@@ -21,6 +24,7 @@ import {
   type PreparedBook,
   searchStart,
   sliceExcerpt,
+  validateBookmarks,
   validatePersonNames,
 } from "./reader.ts";
 
@@ -54,12 +58,18 @@ document.body.innerHTML = `
     </form>
     <div class="tabs" role="tablist" aria-label="书库导航">
       <button id="books-tab" role="tab" aria-selected="true" aria-controls="books-panel">书籍</button>
+      <button id="chapters-tab" role="tab" aria-selected="false" aria-controls="chapters-panel">章节</button>
+      <button id="bookmarks-tab" role="tab" aria-selected="false" aria-controls="bookmarks-panel">书签</button>
       <button id="results-tab" role="tab" aria-selected="false" aria-controls="results-panel">搜索结果</button>
     </div>
     <section id="books-panel" class="list-panel" role="tabpanel" aria-labelledby="books-tab">
       <input id="book-filter" class="book-filter" type="search" aria-label="筛选书名或路径" placeholder="筛选书名或路径">
       <p id="book-count" class="hint"></p>
       <div id="books" class="items"></div>
+    </section>
+    <section id="chapters-panel" class="list-panel" role="tabpanel" aria-labelledby="chapters-tab" hidden>
+      <p id="chapter-count" class="hint">当前书籍目录</p>
+      <div id="chapters" class="items">请先打开一本书。</div>
     </section>
     <section id="results-panel" class="list-panel" role="tabpanel" aria-labelledby="results-tab" hidden>
       <p id="result-count" class="hint">输入内容，开始搜索。</p>
@@ -68,6 +78,10 @@ document.body.innerHTML = `
         <button id="results-prev" disabled>上一组</button>
         <button id="results-next" disabled>下一组</button>
       </div>
+    </section>
+    <section id="bookmarks-panel" class="list-panel" role="tabpanel" aria-labelledby="bookmarks-tab" hidden>
+      <p id="bookmark-count" class="hint"></p>
+      <div id="bookmarks" class="items"></div>
     </section>
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
   </aside>
@@ -128,6 +142,19 @@ document.body.innerHTML = `
       <button class="primary" type="submit">保存</button>
     </form>
   </dialog>
+  <dialog id="bookmark-editor" class="reader-dialog" aria-labelledby="bookmark-title">
+    <form id="bookmark-form" class="dialog-form">
+      <header>
+        <h2 id="bookmark-title">保存书签</h2>
+        <button id="bookmark-cancel" type="button">取消</button>
+      </header>
+      <blockquote id="bookmark-quote" class="bookmark-quote"></blockquote>
+      <label for="bookmark-note">注释（可选）</label>
+      <textarea id="bookmark-note" rows="4" autofocus></textarea>
+      <div id="bookmark-error" class="notice" role="status" aria-live="polite"></div>
+      <button class="primary" type="submit">保存</button>
+    </form>
+  </dialog>
   <dialog id="background-dialog" class="reader-dialog" aria-labelledby="background-title">
     <form id="background-form" class="dialog-form">
       <header>
@@ -176,6 +203,7 @@ document.body.innerHTML = `
   </dialog>
   <div id="selection-toolbar" class="selection-toolbar" role="toolbar" aria-label="选中文字操作" hidden>
     <button id="mark-person" type="button">标记人名</button>
+    <button id="add-bookmark" type="button" aria-haspopup="dialog" aria-controls="bookmark-editor">加入书签</button>
   </div>
 `;
 
@@ -186,6 +214,9 @@ function element<T extends HTMLElement>(id: string, type: new () => T): T {
 }
 
 const books = element("books", HTMLDivElement);
+const chapters = element("chapters", HTMLDivElement);
+let readingChapters: readonly Chapter[] = [];
+let activeChapter: HTMLButtonElement | undefined;
 const results = element("results", HTMLDivElement);
 const notice = element("notice", HTMLDivElement);
 const query = element("query", HTMLInputElement);
@@ -199,6 +230,11 @@ const personEditor = element("person-editor", HTMLDialogElement);
 const personNamesInput = element("person-names", HTMLTextAreaElement);
 const personNamesError = element("person-names-error", HTMLDivElement);
 const editPersonNames = element("edit-person-names", HTMLButtonElement);
+const bookmarkEditor = element("bookmark-editor", HTMLDialogElement);
+const bookmarkNote = element("bookmark-note", HTMLTextAreaElement);
+const bookmarkError = element("bookmark-error", HTMLDivElement);
+const bookmarksKey = "lsearch.bookmarks";
+let editingQuote: string | undefined;
 const backgroundDialog = element("background-dialog", HTMLDialogElement);
 const backgroundFile = element("background-file", HTMLInputElement);
 const backgroundBlur = element("background-blur", HTMLInputElement);
@@ -240,7 +276,7 @@ const resultsNext = element("results-next", HTMLButtonElement);
 const article = element("page-text", HTMLElement);
 const reader = new ViewportReader(article);
 const selectionToolbar = element("selection-toolbar", HTMLDivElement);
-let selectedName: { book: Book; text: string } | undefined;
+let selectedText: { book: Book; text: string } | undefined;
 let library: Library | undefined;
 let readingBook: Book | undefined;
 let currentPage: Pick<BookExcerpt, "start" | "end"> | undefined;
@@ -298,9 +334,77 @@ function readPersonNames(book: Book): string[] {
   return validatePersonNames(JSON.parse(stored));
 }
 
+function readBookmarks(): Bookmark[] {
+  const stored = localStorage.getItem(bookmarksKey);
+  return stored === null ? [] : validateBookmarks(JSON.parse(stored));
+}
+
+function saveBookmarks(bookmarks: Bookmark[]): void {
+  localStorage.setItem(
+    bookmarksKey,
+    JSON.stringify(validateBookmarks(bookmarks)),
+  );
+  renderBookmarks();
+}
+
+function editBookmark(quote: string): void {
+  const existing = readBookmarks().find((bookmark) => bookmark.quote === quote);
+  editingQuote = quote;
+  element("bookmark-quote", HTMLElement).textContent = quote;
+  bookmarkNote.value = existing?.note ?? "";
+  bookmarkError.textContent = "";
+  bookmarkError.classList.remove("error");
+  bookmarkError.setAttribute("role", "status");
+  hideSelectionToolbar();
+  bookmarkEditor.showModal();
+  bookmarkNote.focus();
+}
+
+function renderBookmarks(): void {
+  const bookmarks = readBookmarks();
+  const container = element("bookmarks", HTMLDivElement);
+  element("bookmark-count", HTMLParagraphElement).textContent =
+    `${bookmarks.length} 个书签 · 点击摘录在当前书库查找原文`;
+  container.replaceChildren();
+  for (const bookmark of bookmarks) {
+    const card = document.createElement("div");
+    card.className = "bookmark-card";
+    const open = item(bookmark.quote, "查找原文", bookmark.note ?? "");
+    open.onclick = () =>
+      void run(() =>
+        search({
+          query: bookmark.quote,
+          mode: "quote",
+          window: 1,
+          topK: 20,
+          offset: 0,
+        })
+      );
+    const actions = document.createElement("div");
+    actions.className = "bookmark-actions";
+    const edit = document.createElement("button");
+    edit.textContent = "编辑注释";
+    edit.onclick = () => void run(() => editBookmark(bookmark.quote));
+    const remove = document.createElement("button");
+    remove.textContent = "删除";
+    remove.onclick = () =>
+      void run(() =>
+        saveBookmarks(
+          readBookmarks().filter((entry) => entry.quote !== bookmark.quote),
+        )
+      );
+    actions.append(edit, remove);
+    card.append(open, actions);
+    container.append(card);
+  }
+  if (!bookmarks.length) {
+    container.textContent = "在正文中选中文字，点击“加入书签”保存摘录。";
+  }
+}
+
 function hideSelectionToolbar(): void {
   selectionToolbar.hidden = true;
-  selectedName = undefined;
+  selectedText = undefined;
 }
 
 async function namesForExcerpt(book: Book, excerpt: BookExcerpt) {
@@ -337,14 +441,65 @@ async function namesForExcerpt(book: Book, excerpt: BookExcerpt) {
   })).filter((range) => range.start < excerpt.end && range.end > excerpt.start);
 }
 
-function tab(name: "books" | "results"): void {
-  for (const value of ["books", "results"]) {
+function tab(name: "books" | "chapters" | "bookmarks" | "results"): void {
+  for (const value of ["books", "chapters", "bookmarks", "results"]) {
     element(`${value}-panel`, HTMLElement).hidden = value !== name;
     element(`${value}-tab`, HTMLButtonElement).setAttribute(
       "aria-selected",
       String(value === name),
     );
   }
+  if (name === "chapters") syncCurrentChapter(true);
+}
+
+function syncCurrentChapter(reveal = false): void {
+  const index = currentPage
+    ? chapterIndexAtOffset(readingChapters, currentPage.start)
+    : -1;
+  const child = index >= 0 ? chapters.children.item(index) : null;
+  const selected = child instanceof HTMLButtonElement ? child : undefined;
+  if (activeChapter !== selected) {
+    activeChapter?.classList.remove("selected");
+    activeChapter?.removeAttribute("aria-current");
+    activeChapter = selected;
+    activeChapter?.classList.add("selected");
+    activeChapter?.setAttribute("aria-current", "location");
+    reveal = true;
+  }
+  if (
+    reveal && !element("chapters-panel", HTMLElement).hidden
+  ) activeChapter?.scrollIntoView({ block: "nearest" });
+}
+
+function renderChapters(): void {
+  chapters.replaceChildren();
+  activeChapter = undefined;
+  element("chapter-count", HTMLParagraphElement).textContent = readingBook
+    ? `${readingBook.title} · ${readingChapters.length} 个章节`
+    : "当前书籍目录";
+  if (!readingBook || !readingChapters.length) {
+    chapters.textContent = readingBook
+      ? "当前书籍未识别到章节。"
+      : "请先打开一本书。";
+    return;
+  }
+  const book = readingBook;
+  const baseLevel = readingChapters.reduce(
+    (level, chapter) => Math.min(level, chapter.level),
+    6,
+  );
+  const fragment = document.createDocumentFragment();
+  for (const chapter of readingChapters) {
+    const button = document.createElement("button");
+    button.className = "list-item chapter-item";
+    button.textContent = chapter.title;
+    button.style.paddingInlineStart = `${
+      12 + (chapter.level - baseLevel) * 16
+    }px`;
+    button.onclick = () => void run(() => openBook(book, chapter.start));
+    fragment.append(button);
+  }
+  chapters.append(fragment);
 }
 
 function item(
@@ -423,11 +578,14 @@ async function navigate(
   clearTimeout(progressTimer);
   hideSelectionToolbar();
   const request = ++navigationRequest;
+  const changedBook = readingBook?.id !== book.id ||
+    readingBook.sha256 !== book.sha256;
   const capacity = reader.capacity();
   backwards = backwards || (offset === book.characters && offset > 0);
   const start = backwards ? Math.max(0, offset - capacity) : offset;
   const length = backwards ? Math.max(1, offset - start) : capacity;
   let response: BookExcerpt;
+  let bookChapters = readingChapters;
   if (book.bytes <= CLIENT_BOOK_LIMIT) {
     if (cachedBook?.id !== book.id || cachedBook.sha256 !== book.sha256) {
       const loaded = await api.getBook(book.id);
@@ -445,9 +603,21 @@ async function navigate(
       ...sliceExcerpt(cachedBook.prepared, book.id, start, length),
       sha256: cachedBook.sha256,
     };
+    bookChapters = cachedBook.prepared.chapters;
   } else {
     cachedBook = undefined;
-    response = await api.getExcerpt(book.id, start, length);
+    const [excerpt, contents] = await Promise.all([
+      api.getExcerpt(book.id, start, length),
+      changedBook ? api.getChapters(book.id) : undefined,
+    ]);
+    response = excerpt;
+    if (request !== navigationRequest) return false;
+    if (contents) {
+      if (contents.sha256 !== book.sha256) {
+        throw new Error("书籍内容已更新，请刷新书库后重新打开。");
+      }
+      bookChapters = contents.chapters;
+    }
   }
   if (request !== navigationRequest) return false;
   if (response.sha256 !== book.sha256) {
@@ -455,9 +625,9 @@ async function navigate(
   }
   const people = await namesForExcerpt(book, response);
   if (request !== navigationRequest) return false;
-  const changedBook = readingBook?.id !== book.id;
   currentPage = reader.show(response, match?.ranges ?? [], backwards, people);
   readingBook = book;
+  readingChapters = bookChapters;
   selectedMatch = match;
   element("reader", HTMLElement).setAttribute(
     "aria-label",
@@ -465,7 +635,11 @@ async function navigate(
   );
   article.setAttribute("aria-label", `${book.title} 正文`);
   renderPageControls();
-  if (changedBook) renderBooks();
+  if (changedBook) {
+    renderBooks();
+    renderChapters();
+  }
+  syncCurrentChapter();
   return true;
 }
 
@@ -506,6 +680,12 @@ async function resizePages(): Promise<void> {
   }
 }
 
+async function openSearchResult(match: SearchResult): Promise<void> {
+  const book = library?.books.find((book) => book.id === match.contentId);
+  if (!book) throw new Error("书籍已变化，请刷新书库后重新搜索。");
+  await openBook(book, searchStart(match.start), match);
+}
+
 function renderResults(): void {
   const fragment = document.createDocumentFragment();
   for (const match of searchResults) {
@@ -522,16 +702,10 @@ function renderResults(): void {
       match.excerpt,
     );
     button.title = match.path;
-    button.addEventListener("click", () =>
-      void run(async () => {
-        const book = library?.books.find((book) => book.id === match.contentId);
-        if (!book) throw new Error("书籍已变化，请刷新书库后重新搜索。");
-        await openBook(
-          book,
-          searchStart(match.start),
-          match,
-        );
-      }));
+    button.addEventListener(
+      "click",
+      () => void run(() => openSearchResult(match)),
+    );
     fragment.append(button);
   }
   results.replaceChildren(fragment);
@@ -543,10 +717,12 @@ function renderResults(): void {
 async function search(options: SearchOptions): Promise<void> {
   const started = performance.now();
   searchButton.disabled = true;
-  resultsPrev.disabled = true;
-  resultsNext.disabled = true;
+  if (options.mode !== "quote") {
+    resultsPrev.disabled = true;
+    resultsNext.disabled = true;
+    tab("results");
+  }
   searchButton.textContent = "搜索中…";
-  tab("results");
   try {
     if (!options.query.trim()) throw new Error("请输入搜索内容。");
     const history = readSearchHistory();
@@ -559,6 +735,13 @@ async function search(options: SearchOptions): Promise<void> {
     );
     const response = await api.search(options);
     const received = performance.now();
+    if (
+      options.mode === "quote" && options.offset === 0 && response.total === 1
+    ) {
+      await openSearchResult(response.results[0]);
+      return;
+    }
+    tab("results");
     lastSearch = { options: { ...options }, limit: response.limit };
     searchResults = response.results;
     renderResults();
@@ -588,6 +771,8 @@ async function search(options: SearchOptions): Promise<void> {
   } catch (error) {
     searchResults = [];
     lastSearch = undefined;
+    resultsPrev.disabled = true;
+    resultsNext.disabled = true;
     results.replaceChildren();
     element("result-count", HTMLParagraphElement).textContent =
       "搜索失败，请查看下方提示。";
@@ -635,6 +820,8 @@ async function loadLibrary(): Promise<void> {
     hideSelectionToolbar();
     navigationRequest++;
     readingBook = undefined;
+    readingChapters = [];
+    renderChapters();
     currentPage = undefined;
     selectedMatch = undefined;
     previousStarts = [];
@@ -656,19 +843,28 @@ async function loadLibrary(): Promise<void> {
 }
 
 element("books-tab", HTMLButtonElement).onclick = () => tab("books");
+element("chapters-tab", HTMLButtonElement).onclick = () => tab("chapters");
 element("results-tab", HTMLButtonElement).onclick = () => tab("results");
+element("bookmarks-tab", HTMLButtonElement).onclick = () =>
+  void run(() => {
+    tab("bookmarks");
+    renderBookmarks();
+  });
 bookFilter.oninput = renderBooks;
 element("refresh", HTMLButtonElement).onclick = () => void run(loadLibrary);
 document.addEventListener("selectionchange", () => {
   const selection = reader.selection();
   if (
     !readingBook || !selection || historyDialog.open || personEditor.open ||
-    backgroundDialog.open
+    backgroundDialog.open || bookmarkEditor.open
   ) {
     hideSelectionToolbar();
     return;
   }
-  selectedName = { book: readingBook, text: selection.text };
+  selectedText = { book: readingBook, text: selection.text };
+  element("mark-person", HTMLButtonElement).hidden = /[\r\n\u2028\u2029]/u.test(
+    selection.text,
+  );
   selectionToolbar.hidden = false;
   const rect = selection.rect;
   const width = selectionToolbar.offsetWidth;
@@ -696,7 +892,7 @@ document.addEventListener("pointerdown", (event) => {
 selectionToolbar.onpointerdown = (event) => event.preventDefault();
 element("mark-person", HTMLButtonElement).onclick = () =>
   void run(async () => {
-    const selected = selectedName;
+    const selected = selectedText;
     if (!selected || selected.book.sha256 !== readingBook?.sha256) {
       throw new Error("请先在当前书籍正文中选择人名。");
     }
@@ -704,7 +900,7 @@ element("mark-person", HTMLButtonElement).onclick = () =>
     if (!names.includes(selected.text)) {
       localStorage.setItem(
         personNamesKey(selected.book),
-        JSON.stringify([...names, selected.text]),
+        JSON.stringify(validatePersonNames([...names, selected.text])),
       );
     }
     hideSelectionToolbar();
@@ -713,6 +909,29 @@ element("mark-person", HTMLButtonElement).onclick = () =>
   });
 globalThis.addEventListener("resize", hideSelectionToolbar);
 document.addEventListener("scroll", hideSelectionToolbar, true);
+element("add-bookmark", HTMLButtonElement).onclick = () =>
+  void run(() => {
+    if (!selectedText) throw new Error("请先在正文中选择书签摘录。");
+    editBookmark(selectedText.text);
+  });
+element("bookmark-cancel", HTMLButtonElement).onclick = () =>
+  bookmarkEditor.close();
+bookmarkEditor.onclose = () => editingQuote = undefined;
+element("bookmark-form", HTMLFormElement).onsubmit = (event) => {
+  event.preventDefault();
+  void run(() => {
+    if (!editingQuote) throw new Error("请重新选择书签摘录。");
+    const note = bookmarkNote.value.trim();
+    saveBookmarks([
+      { quote: editingQuote, ...(note ? { note } : {}) },
+      ...readBookmarks().filter((bookmark) => bookmark.quote !== editingQuote),
+    ]);
+    bookmarkEditor.close();
+    document.getSelection()?.removeAllRanges();
+    tab("bookmarks");
+    notice.textContent = "书签已保存。";
+  }, bookmarkError);
+};
 editPersonNames.onclick = () =>
   void run(() => {
     if (!readingBook) throw new Error("请先打开一本书。");
@@ -930,6 +1149,7 @@ progress.onchange = seekProgress;
 document.addEventListener("keydown", (event) => {
   if (
     historyDialog.open || personEditor.open || backgroundDialog.open ||
+    bookmarkEditor.open ||
     event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
     (event.target instanceof HTMLElement &&
       event.target.closest(
@@ -983,6 +1203,7 @@ readerSettings.onsubmit = (event) => {
 new ResizeObserver(scheduleResize).observe(article);
 document.fonts.addEventListener("loadingdone", scheduleResize);
 
+await run(renderBookmarks);
 await run(async () => {
   await loadLibrary();
   const stored = localStorage.getItem(readerSettingsKey);

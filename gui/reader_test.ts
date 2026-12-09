@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
   BACKGROUND_GRADIENT_DIRECTIONS,
   backgroundGradient,
+  chapterIndexAtOffset,
   DEFAULT_BACKGROUND_SETTINGS,
   findBoundary,
   formatPersonNames,
@@ -17,9 +18,40 @@ import {
   sliceExcerpt,
   slicePage,
   validateBackgroundSettings,
+  validateBookmarks,
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("bookmarks restore quotes and optional notes independently of source locations", () => {
+  const bookmarks = [
+    { quote: "一句话 😀" },
+    { quote: "第一段\r\n第二段 | 原文", note: "我的注释\n第二行" },
+  ];
+  assert.deepEqual(
+    validateBookmarks(JSON.parse(JSON.stringify(bookmarks))),
+    bookmarks,
+  );
+  assert.deepEqual(
+    validateBookmarks([{ quote: "摘录", path: "old.txt", start: 123 }]),
+    [{ quote: "摘录" }],
+  );
+  for (
+    const invalid of [
+      null,
+      {},
+      [null],
+      [{}],
+      [{ quote: "" }],
+      [{ quote: " \n " }],
+      [{ quote: " 未修剪" }],
+      [{ quote: "摘录", note: 123 }],
+      [{ quote: "重复" }, { quote: "重复", note: "另一条注释" }],
+    ]
+  ) {
+    assert.throws(() => validateBookmarks(invalid), /书签/u);
+  }
+});
 
 Deno.test("reading background validates blur and softness settings before persistence", () => {
   assert.deepEqual(validateBackgroundSettings({ blur: 0, softness: 100 }), {
@@ -460,6 +492,66 @@ Deno.test("reader recognizes title and chapter lines with Unicode-safe cross-pag
     prepareBook("这是正文。\n普通短行\n").headings,
     [],
   );
+});
+
+Deno.test("chapter directory preserves hierarchy and Unicode positions while excluding plain book titles", () => {
+  const lines = [
+    "\uFEFF书😀名",
+    "书名：示例",
+    "第一卷 起始",
+    "第一章 初见",
+    "第一节 相逢",
+    "这是正文。",
+    "Part II Return",
+    "Chapter IV Home",
+    "# 尾声 #",
+    "### 回望",
+  ];
+  const text = lines.join("\r\n");
+  const book = prepareBook(text);
+  assert.deepEqual(
+    book.chapters,
+    [
+      { title: "第一卷 起始", level: 1 },
+      { title: "第一章 初见", level: 2 },
+      { title: "第一节 相逢", level: 3 },
+      { title: "Part II Return", level: 1 },
+      { title: "Chapter IV Home", level: 2 },
+      { title: "尾声", level: 1 },
+      { title: "回望", level: 3 },
+    ].map((chapter, index) => {
+      const line = lines[[2, 3, 4, 6, 7, 8, 9][index]];
+      return {
+        ...chapter,
+        start: Array.from(text.slice(0, text.indexOf(line))).length,
+      };
+    }),
+  );
+  for (const chapter of book.chapters) {
+    assert.ok(
+      book.headings.some((heading) => heading.start === chapter.start),
+    );
+  }
+  assert.deepEqual(prepareBook("普通书名\n这是正文。\n普通短行").chapters, []);
+  assert.deepEqual(prepareBook("").chapters, []);
+});
+
+Deno.test("current chapter follows the page start across chapter boundaries and navigation directions", () => {
+  const book = prepareBook("书😀名\n第一章 起始\n内容。\n第二章 后续\n结尾。");
+  const [first, second] = book.chapters;
+  for (
+    const [offset, expected] of [
+      [0, -1],
+      [first.start, 0],
+      [second.start - 1, 0],
+      [second.start, 1],
+      [Array.from(book.text).length, 1],
+      [first.start + 1, 0],
+    ]
+  ) {
+    assert.equal(chapterIndexAtOffset(book.chapters, offset), expected);
+  }
+  assert.equal(chapterIndexAtOffset([], 0), -1);
 });
 
 Deno.test("prepared text supports repeated local paging without splitting Unicode characters", () => {
