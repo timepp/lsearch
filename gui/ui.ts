@@ -16,17 +16,21 @@ import {
   BACKGROUND_SIZES,
   type Bookmark,
   type Chapter,
+  chapterFocusIndex,
   chapterIndexAtOffset,
   CLIENT_BOOK_LIMIT,
   DEFAULT_AUTO_READING,
   DEFAULT_BACKGROUND_SETTINGS,
   formatPersonNames,
+  groupChapters,
   offsetForProgress,
   parsePersonNames,
   personNameRanges,
   prepareBook,
   type PreparedBook,
   ReadingPacer,
+  readingShortcut,
+  searchResultTarget,
   searchStart,
   sliceExcerpt,
   validateAutoReadingSettings,
@@ -81,6 +85,10 @@ document.body.innerHTML = `
       <p id="result-count" class="hint">输入内容，开始搜索。</p>
       <div id="results" class="items"></div>
       <div class="result-pager">
+        <button id="result-previous" type="button" title="Shift+F3" disabled>上一处</button>
+        <button id="result-next" type="button" title="F3" disabled>下一处</button>
+      </div>
+      <div class="result-pager">
         <button id="results-prev" disabled>上一组</button>
         <button id="results-next" disabled>下一组</button>
       </div>
@@ -92,38 +100,17 @@ document.body.innerHTML = `
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
   </aside>
   <main id="reader" class="reader" aria-label="书籍阅读区">
-    <form id="reader-settings" class="reader-settings" aria-label="阅读设置">
-      <label>字体 <input id="reader-font" list="reader-fonts" value="QingYuan" required aria-label="正文字体"></label>
-      <datalist id="reader-fonts">
-        <option value="QingYuan"></option>
-        <option value="Microsoft YaHei"></option>
-        <option value="SimSun"></option>
-        <option value="KaiTi"></option>
-        <option value="FangSong"></option>
-        <option value="Noto Serif SC"></option>
-        <option value="Source Han Serif SC"></option>
-      </datalist>
-      <label>字号 <input id="reader-font-size" type="number" min="12" max="40" step="1" value="19" required aria-label="正文字号">px</label>
-      <label><input id="reader-compact" type="checkbox">紧凑模式</label>
-      <button type="submit">应用</button>
-      <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
-      <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
-    </form>
-    <form id="auto-reading-settings" class="reader-settings" aria-label="自动阅读设置">
-      <label>自动阅读
-        <select id="auto-reading-mode" aria-label="自动阅读模式">
-          <option value="page">翻页</option>
-          <option value="scroll">滚动</option>
-        </select>
-      </label>
-      <label>速度 <input id="auto-reading-speed" type="number" min="1" step="1" value="${DEFAULT_AUTO_READING.speed}" required aria-label="自动阅读速度">字/分钟</label>
-      <button id="auto-reading-toggle" type="button" aria-pressed="false" disabled>开始自动阅读</button>
-    </form>
+    <div class="reader-toolbar" role="group" aria-label="阅读工具栏">
+      <button id="chapter-picker-button" type="button" title="选择章节（Alt+C）" aria-haspopup="dialog" aria-controls="chapter-picker" disabled>章节</button>
+      <button id="auto-reading-toggle" type="button" title="Space" aria-pressed="false" disabled>开始自动阅读</button>
+      <button id="reader-settings-button" type="button" aria-haspopup="dialog" aria-controls="reader-settings-dialog">阅读设置</button>
+      <button id="shortcuts-button" type="button" title="?" aria-haspopup="dialog" aria-controls="shortcuts-dialog">快捷键</button>
+    </div>
     <div id="reading-area" class="reading-area">
       <div id="reading-background" class="reading-background" aria-hidden="true">
         <div id="reading-background-image" class="reading-background-image" hidden></div>
       </div>
-      <article id="page-text" class="page-text" aria-label="书籍正文">
+      <article id="page-text" class="page-text" aria-label="书籍正文" tabindex="-1">
         <div class="welcome"><span>书中有你想找的答案。</span><p>关键词检索 · 语义搜索 · 本地缓存阅读</p></div>
       </article>
     </div>
@@ -132,12 +119,80 @@ document.body.innerHTML = `
       <div class="progress-control">
         <label for="progress">进度</label>
         <input id="progress" type="range" min="0" max="100" step="0.1" value="0" disabled>
-        <output id="progress-value" for="progress">0.0%</output>
+        <form id="progress-form" class="progress-entry">
+          <input id="progress-value" type="text" inputmode="decimal" pattern="(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)" value="0.0" required aria-label="阅读百分比" title="输入 0–100 的百分比后按回车跳转（Ctrl+G）" disabled><span>%</span>
+        </form>
       </div>
       <button id="next" disabled>下一页 →</button>
       <p id="page-info" class="hint">按需显示当前文字 · 按全文字符比例跳转</p>
     </footer>
   </main>
+  <dialog id="reader-settings-dialog" class="reader-dialog" aria-labelledby="reader-settings-title">
+    <header>
+      <h2 id="reader-settings-title">阅读设置</h2>
+      <button id="reader-settings-close" type="button">关闭</button>
+    </header>
+    <div class="reader-settings-content">
+      <form id="reader-settings" class="dialog-form reader-settings" aria-label="阅读排版">
+        <label>字体 <input id="reader-font" list="reader-fonts" value="QingYuan" required aria-label="正文字体"></label>
+        <datalist id="reader-fonts">
+          <option value="QingYuan"></option>
+          <option value="Microsoft YaHei"></option>
+          <option value="SimSun"></option>
+          <option value="KaiTi"></option>
+          <option value="FangSong"></option>
+          <option value="Noto Serif SC"></option>
+          <option value="Source Han Serif SC"></option>
+        </datalist>
+        <label>字号 <input id="reader-font-size" type="number" min="12" max="40" step="1" value="19" required aria-label="正文字号">px</label>
+        <label><input id="reader-compact" type="checkbox">紧凑模式</label>
+        <button type="submit">应用排版</button>
+        <div class="reader-setting-actions">
+          <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
+          <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
+        </div>
+      </form>
+      <form id="auto-reading-settings" class="dialog-form reader-settings auto-reading-settings" aria-label="自动阅读设置">
+        <label>自动阅读
+          <select id="auto-reading-mode" aria-label="自动阅读模式">
+            <option value="page">翻页</option>
+            <option value="scroll">滚动</option>
+          </select>
+        </label>
+        <label>速度 <input id="auto-reading-speed" type="number" min="1" step="1" value="${DEFAULT_AUTO_READING.speed}" required aria-label="自动阅读速度">字/分钟</label>
+        <button type="submit">应用并开始自动阅读</button>
+      </form>
+    </div>
+  </dialog>
+  <dialog id="chapter-picker" class="reader-dialog chapter-picker" aria-labelledby="chapter-picker-title" aria-describedby="chapter-picker-hint">
+    <header>
+      <h2 id="chapter-picker-title">选择章节</h2>
+      <button id="chapter-picker-close" type="button">关闭</button>
+    </header>
+    <p id="chapter-picker-hint" class="hint">方向键移动焦点，Home / End 到首尾章节，Enter / Space 选择，Esc 取消。</p>
+    <div id="chapter-choices" class="chapter-choices" role="group" aria-label="全部章节"></div>
+    <div id="chapter-picker-error" class="notice" role="status" aria-live="polite"></div>
+  </dialog>
+  <dialog id="shortcuts-dialog" class="reader-dialog" aria-labelledby="shortcuts-title">
+    <header>
+      <h2 id="shortcuts-title">阅读快捷键</h2>
+      <button id="shortcuts-close" type="button">关闭</button>
+    </header>
+    <dl class="shortcut-list">
+      <dt>Ctrl+F</dt><dd>定位搜索框并选中搜索词</dd>
+      <dt>Alt+C</dt><dd>选择章节</dd>
+      <dt>Ctrl+G</dt><dd>输入百分比，回车跳转</dd>
+      <dt>F3 / Shift+F3</dt><dd>下一个 / 上一个搜索结果</dd>
+      <dt>Ctrl+← / Ctrl+→</dt><dd>上一章 / 下一章</dd>
+      <dt>← / →、PageUp / PageDown</dt><dd>上一页 / 下一页</dd>
+      <dt>↑ / ↓</dt><dd>上滚 / 下滚一行</dd>
+      <dt>Space</dt><dd>开始 / 暂停自动阅读</dd>
+      <dt>Ctrl+Home / Ctrl+End</dt><dd>书籍开头 / 末尾</dd>
+      <dt>?</dt><dd>显示快捷键帮助</dd>
+      <dt>Esc</dt><dd>关闭对话框；从搜索框或百分比输入框返回正文</dd>
+    </dl>
+    <p class="hint">输入控件保留编辑按键；Ctrl+F、Ctrl+G、Alt+C 和 F3 可直接使用。对话框打开时使用对话框内的按键。</p>
+  </dialog>
   <dialog id="search-history" class="reader-dialog" aria-labelledby="history-title">
     <header>
       <h2 id="history-title">搜索历史</h2>
@@ -254,6 +309,15 @@ function element<T extends HTMLElement>(id: string, type: new () => T): T {
 
 const books = element("books", HTMLDivElement);
 const chapters = element("chapters", HTMLDivElement);
+const chapterPicker = element("chapter-picker", HTMLDialogElement);
+const chapterPickerButton = element("chapter-picker-button", HTMLButtonElement);
+const chapterChoices = element("chapter-choices", HTMLDivElement);
+const chapterPickerError = element("chapter-picker-error", HTMLDivElement);
+const shortcutsDialog = element("shortcuts-dialog", HTMLDialogElement);
+const readerSettingsDialog = element(
+  "reader-settings-dialog",
+  HTMLDialogElement,
+);
 let readingChapters: readonly Chapter[] = [];
 let activeChapter: HTMLButtonElement | undefined;
 const results = element("results", HTMLDivElement);
@@ -312,7 +376,10 @@ const searchHistoryKey = "lsearch.search.history";
 const previous = element("previous", HTMLButtonElement);
 const next = element("next", HTMLButtonElement);
 const progress = element("progress", HTMLInputElement);
-const progressValue = element("progress-value", HTMLOutputElement);
+const progressValue = element("progress-value", HTMLInputElement);
+const progressForm = element("progress-form", HTMLFormElement);
+const resultPrevious = element("result-previous", HTMLButtonElement);
+const resultNext = element("result-next", HTMLButtonElement);
 const resultsPrev = element("results-prev", HTMLButtonElement);
 const resultsNext = element("results-next", HTMLButtonElement);
 const article = element("page-text", HTMLElement);
@@ -334,7 +401,11 @@ let readingBook: Book | undefined;
 let currentPage: Pick<BookExcerpt, "start" | "end"> | undefined;
 let previousStarts: number[] = [];
 let selectedMatch: SearchResult | undefined;
-let lastSearch: { options: SearchOptions; limit: number } | undefined;
+let lastSearch:
+  | { options: SearchOptions; limit: number; total: number }
+  | undefined;
+let selectedResultIndex = -1;
+let resultNavigationRunning = false;
 let navigationRequest = 0;
 let progressTimer: ReturnType<typeof setTimeout>;
 let searchResults: SearchResult[] = [];
@@ -524,6 +595,7 @@ function syncCurrentChapter(reveal = false): void {
 }
 
 function renderChapters(): void {
+  chapterPickerButton.disabled = !readingChapters.length;
   chapters.replaceChildren();
   activeChapter = undefined;
   element("chapter-count", HTMLParagraphElement).textContent = readingBook
@@ -552,6 +624,141 @@ function renderChapters(): void {
     fragment.append(button);
   }
   chapters.append(fragment);
+}
+
+function modalOpen(): boolean {
+  return document.querySelector("dialog[open]") !== null;
+}
+
+function focusReading(): void {
+  article.focus({ preventScroll: true });
+}
+
+function openChapterPicker(): void {
+  if (!readingBook) throw new Error("请先打开一本书。");
+  if (!readingChapters.length) throw new Error("当前书籍未识别到章节。");
+  pauseAutoReading();
+  hideSelectionToolbar();
+  const book = readingBook;
+  const groups = groupChapters(readingChapters);
+  const visibleChapters = groups.flat();
+  const current = chapterIndexAtOffset(
+    visibleChapters,
+    currentPage?.start ?? 0,
+  );
+  chapterChoices.replaceChildren();
+  chapterPickerError.textContent = "";
+  element("chapter-picker-title", HTMLHeadingElement).textContent =
+    `${book.title} · 选择章节`;
+  let index = 0;
+  for (const [groupIndex, group] of groups.entries()) {
+    const region = document.createElement("section");
+    region.className = "chapter-group";
+    region.setAttribute("aria-label", group[0].title);
+    region.style.setProperty(
+      "--chapter-group-hue",
+      String(groupIndex * 137.508 % 360),
+    );
+    const children = document.createElement("div");
+    children.className = "chapter-group-items";
+    for (const [position, chapter] of group.entries()) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = chapter.title;
+      button.tabIndex = index === Math.max(0, current) ? 0 : -1;
+      if (index === current) {
+        button.classList.add("selected");
+        button.setAttribute("aria-current", "location");
+      }
+      if (position === 0) {
+        button.classList.add("chapter-group-title");
+        region.append(button);
+      } else {
+        button.style.paddingInlineStart = `${
+          10 + Math.max(0, chapter.level - group[0].level - 1) * 14
+        }px`;
+        if (group[position + 1]?.level > chapter.level) {
+          button.classList.add("chapter-parent");
+        }
+        children.append(button);
+      }
+      button.onclick = () =>
+        void run(async () => {
+          await openBook(book, chapter.start);
+          if (readingBook?.id === book.id) {
+            chapterPicker.close();
+            focusReading();
+          }
+        }, chapterPickerError);
+      index++;
+    }
+    if (children.childElementCount) {
+      region.classList.add("has-children");
+      region.append(children);
+    }
+    chapterChoices.append(region);
+  }
+  chapterPicker.showModal();
+  const focused = chapterChoices.querySelector<HTMLButtonElement>(
+    '[tabindex="0"]',
+  );
+  focused?.focus();
+  focused?.scrollIntoView({ block: "nearest" });
+}
+
+chapterChoices.onkeydown = (event) => {
+  if (
+    event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+    event.shiftKey ||
+    !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]
+      .includes(event.key)
+  ) return;
+  const buttons = Array.from(chapterChoices.querySelectorAll("button"));
+  const index = buttons.findIndex((button) => button === event.target);
+  if (index < 0) return;
+  event.preventDefault();
+  const target = chapterFocusIndex(
+    buttons.map((button) => button.getBoundingClientRect()),
+    index,
+    event.key,
+  );
+  buttons[index].tabIndex = -1;
+  buttons[target].tabIndex = 0;
+  buttons[target].focus();
+  buttons[target].scrollIntoView({ block: "nearest" });
+};
+chapterPickerButton.onclick = () => void run(openChapterPicker);
+element("chapter-picker-close", HTMLButtonElement).onclick = () =>
+  chapterPicker.close();
+element("shortcuts-button", HTMLButtonElement).onclick = () => {
+  pauseAutoReading();
+  hideSelectionToolbar();
+  shortcutsDialog.showModal();
+};
+element("shortcuts-close", HTMLButtonElement).onclick = () =>
+  shortcutsDialog.close();
+function openReaderSettings(): void {
+  pauseAutoReading();
+  hideSelectionToolbar();
+  readerSettingsDialog.showModal();
+}
+element("reader-settings-button", HTMLButtonElement).onclick =
+  openReaderSettings;
+element("reader-settings-close", HTMLButtonElement).onclick = () =>
+  readerSettingsDialog.close();
+
+async function changeChapter(direction: -1 | 1): Promise<void> {
+  if (!readingBook || !currentPage) throw new Error("请先打开一本书。");
+  if (!readingChapters.length) throw new Error("当前书籍未识别到章节。");
+  const index = chapterIndexAtOffset(readingChapters, currentPage.start) +
+    direction;
+  const chapter = readingChapters[index];
+  if (!chapter) {
+    notice.textContent = direction === -1 ? "已到第一章。" : "已到最后一章。";
+    return;
+  }
+  await openBook(readingBook, chapter.start);
+  focusReading();
 }
 
 function item(
@@ -608,14 +815,17 @@ function renderPageControls(): void {
   autoReadingToggle.disabled = readingBook.characters === 0;
   const page = currentPage;
   progress.disabled = false;
+  progressValue.disabled = false;
   progress.value =
     (readingBook.characters
       ? page.end === readingBook.characters
         ? 100
         : page.start / readingBook.characters * 100
       : 0).toFixed(1);
-  progressValue.value = `${progress.value}%`;
-  progress.setAttribute("aria-valuetext", progressValue.value);
+  if (document.activeElement !== progressValue) {
+    progressValue.value = progress.value;
+  }
+  progress.setAttribute("aria-valuetext", `${progress.value}%`);
   previous.disabled = page.start === 0;
   next.disabled = page.end === readingBook.characters;
   element("page-info", HTMLParagraphElement).textContent =
@@ -884,7 +1094,11 @@ async function startAutoReading(): Promise<void> {
 }
 
 async function applyAutoReadingSettings(): Promise<void> {
-  if (!autoReadingForm.reportValidity()) return;
+  if (!autoReadingForm.checkValidity()) {
+    openReaderSettings();
+    autoReadingForm.reportValidity();
+    return;
+  }
   const settings = validateAutoReadingSettings({
     mode: autoReadingMode.value,
     speed: autoReadingSpeed.valueAsNumber,
@@ -909,12 +1123,14 @@ autoReadingToggle.onclick = () => {
 };
 autoReadingForm.onsubmit = (event) => {
   event.preventDefault();
+  readerSettingsDialog.close();
   autoReadingToggle.click();
 };
 function pauseOnInteraction(event: Event): void {
   if (
     autoReadingRunning && event.target instanceof Node &&
-    !autoReadingForm.contains(event.target)
+    !autoReadingForm.contains(event.target) &&
+    !autoReadingToggle.contains(event.target)
   ) pauseAutoReading();
 }
 document.addEventListener("pointerdown", pauseOnInteraction, true);
@@ -930,6 +1146,62 @@ async function openSearchResult(match: SearchResult): Promise<void> {
   const book = library?.books.find((book) => book.id === match.contentId);
   if (!book) throw new Error("书籍已变化，请刷新书库后重新搜索。");
   await openBook(book, searchStart(match.start), match);
+  if (selectedMatch === match) {
+    selectedResultIndex = searchResults.indexOf(match);
+    syncSearchResultControls();
+  }
+}
+
+function syncSearchResultControls(): void {
+  const busy = searchButton.disabled || resultNavigationRunning;
+  resultPrevious.disabled = busy || !lastSearch?.total;
+  resultNext.disabled = busy || !lastSearch?.total;
+  for (const [index, child] of Array.from(results.children).entries()) {
+    child.classList.toggle("selected", index === selectedResultIndex);
+    if (index === selectedResultIndex) {
+      child.setAttribute("aria-current", "location");
+    } else child.removeAttribute("aria-current");
+  }
+}
+
+async function changeSearchResult(direction: -1 | 1): Promise<void> {
+  if (resultNavigationRunning || searchButton.disabled) return;
+  const last = lastSearch;
+  if (!last?.total) {
+    notice.textContent = "请先搜索并获得匹配结果。";
+    return;
+  }
+  const target = searchResultTarget({
+    offset: last.options.offset,
+    limit: last.limit,
+    total: last.total,
+    index: selectedResultIndex,
+  }, direction);
+  if (!target) {
+    notice.textContent = direction === -1
+      ? "已到第一个搜索结果。"
+      : "已到最后一个搜索结果。";
+    return;
+  }
+  resultNavigationRunning = true;
+  syncSearchResultControls();
+  try {
+    if (target.offset !== last.options.offset) {
+      await search({ ...last.options, offset: target.offset });
+    }
+    const match = searchResults[target.index];
+    if (!match) throw new Error("搜索结果已变化，请重新搜索。");
+    await openSearchResult(match);
+    tab("results");
+    results.children.item(target.index)?.scrollIntoView({ block: "nearest" });
+    notice.textContent = `第 ${
+      target.offset + target.index + 1
+    } / ${last.total} 个搜索结果。`;
+    focusReading();
+  } finally {
+    resultNavigationRunning = false;
+    syncSearchResultControls();
+  }
 }
 
 function renderResults(): void {
@@ -963,6 +1235,7 @@ function renderResults(): void {
 async function search(options: SearchOptions): Promise<void> {
   const started = performance.now();
   searchButton.disabled = true;
+  syncSearchResultControls();
   if (options.mode !== "quote") {
     resultsPrev.disabled = true;
     resultsNext.disabled = true;
@@ -989,14 +1262,15 @@ async function search(options: SearchOptions): Promise<void> {
       return Promise.resolve(accepted);
     });
     const received = performance.now();
-    if (
-      options.mode === "quote" && options.offset === 0 && response.total === 1
-    ) {
-      await openSearchResult(response.results[0]);
-      return;
-    }
-    tab("results");
-    lastSearch = { options: { ...options }, limit: response.limit };
+    const openSingleQuote = options.mode === "quote" &&
+      options.offset === 0 && response.total === 1;
+    if (!openSingleQuote) tab("results");
+    lastSearch = {
+      options: { ...options, offset: response.offset },
+      limit: response.limit,
+      total: response.total,
+    };
+    selectedResultIndex = -1;
     searchResults = response.results;
     renderResults();
     const first = response.total ? response.offset + 1 : 0;
@@ -1022,6 +1296,7 @@ async function search(options: SearchOptions): Promise<void> {
     });
     resultsPrev.disabled = options.offset === 0;
     resultsNext.disabled = response.offset + response.limit >= response.total;
+    if (openSingleQuote) await openSearchResult(response.results[0]);
   } catch (error) {
     searchResults = [];
     lastSearch = undefined;
@@ -1035,6 +1310,7 @@ async function search(options: SearchOptions): Promise<void> {
   } finally {
     searchButton.disabled = false;
     searchButton.textContent = "搜索";
+    syncSearchResultControls();
   }
 }
 
@@ -1059,10 +1335,12 @@ async function loadLibrary(): Promise<void> {
     ? selected
     : "";
   lastSearch = undefined;
+  selectedResultIndex = -1;
   searchResults = [];
   results.replaceChildren();
   resultsPrev.disabled = true;
   resultsNext.disabled = true;
+  syncSearchResultControls();
   element("result-count", HTMLParagraphElement).textContent =
     "输入内容，开始搜索。";
   element("result-count", HTMLParagraphElement).title = "";
@@ -1084,13 +1362,15 @@ async function loadLibrary(): Promise<void> {
     previous.disabled =
       next.disabled =
       progress.disabled =
+      progressValue.disabled =
       editPersonNames.disabled =
       autoReadingToggle.disabled =
         true;
     personEditor.close();
+    chapterPicker.close();
     progress.value = "0";
-    progressValue.value = "0.0%";
-    progress.setAttribute("aria-valuetext", progressValue.value);
+    progressValue.value = "0.0";
+    progress.setAttribute("aria-valuetext", "0.0%");
     element("page-info", HTMLParagraphElement).textContent = "请选择书籍";
   }
   renderBooks();
@@ -1112,8 +1392,7 @@ document.addEventListener("selectionchange", () => {
   const selection = reader.selection();
   if (selection && autoReadingRunning) pauseAutoReading();
   if (
-    !readingBook || !selection || historyDialog.open || personEditor.open ||
-    backgroundDialog.open || bookmarkEditor.open
+    !readingBook || !selection || modalOpen()
   ) {
     hideSelectionToolbar();
     return;
@@ -1385,6 +1664,8 @@ resultsNext.onclick = () => {
     );
   }
 };
+resultPrevious.onclick = () => void run(() => changeSearchResult(-1));
+resultNext.onclick = () => void run(() => changeSearchResult(1));
 previous.onclick = () => {
   void run(() => changePage(true));
 };
@@ -1407,35 +1688,115 @@ function seekProgress(): void {
 progress.oninput = () => {
   pauseAutoReading();
   ++navigationRequest;
-  progressValue.value = `${progress.value}%`;
-  progress.setAttribute("aria-valuetext", progressValue.value);
+  progressValue.value = progress.value;
+  progress.setAttribute("aria-valuetext", `${progress.value}%`);
   clearTimeout(progressTimer);
   progressTimer = setTimeout(seekProgress, 80);
 };
 progress.onchange = seekProgress;
 progress.onpointerup = () => progress.blur();
+progressValue.onfocus = () => {
+  pauseAutoReading();
+  progressValue.select();
+};
+progressForm.onsubmit = (event) => {
+  event.preventDefault();
+  if (!progressForm.reportValidity()) return;
+  const percent = Number(progressValue.value);
+  void run(async () => {
+    if (!readingBook) throw new Error("请先打开一本书。");
+    await openBook(
+      readingBook,
+      offsetForProgress(percent, readingBook.characters),
+      selectedMatch,
+    );
+    focusReading();
+    renderPageControls();
+  });
+};
 document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || modalOpen()) return;
   if (
-    historyDialog.open || personEditor.open || backgroundDialog.open ||
-    bookmarkEditor.open ||
-    event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
-    (event.target instanceof HTMLElement &&
-      event.target.closest(
-        "input, textarea, select, [contenteditable]",
-      ))
-  ) return;
-  if (["ArrowUp", "ArrowDown"].includes(event.key) && readingBook) {
-    event.preventDefault();
-    void run(() => scrollLine(event.key === "ArrowUp" ? -1 : 1));
-  } else if (["PageDown", "ArrowRight"].includes(event.key) && !next.disabled) {
-    event.preventDefault();
-    next.click();
-  } else if (
-    ["PageUp", "ArrowLeft"].includes(event.key) && !previous.disabled
+    event.key === "Escape" &&
+    (event.target === query || event.target === progressValue)
   ) {
     event.preventDefault();
-    previous.click();
+    focusReading();
+    renderPageControls();
+    return;
   }
+  const editing = event.target instanceof HTMLElement &&
+    event.target.closest("input, textarea, select, [contenteditable]") !== null;
+  const action = readingShortcut(event, editing);
+  if (!action) return;
+  if (
+    action === "auto-reading" && event.target instanceof HTMLElement &&
+    event.target.closest("button, a[href], [role=button]")
+  ) return;
+  event.preventDefault();
+  if (
+    event.repeat &&
+    ["auto-reading", "chapters", "help"].includes(action)
+  ) return;
+  void run(async () => {
+    switch (action) {
+      case "search":
+        pauseAutoReading();
+        query.focus();
+        query.select();
+        break;
+      case "progress":
+        if (progressValue.disabled) throw new Error("请先打开一本书。");
+        progressValue.focus();
+        progressValue.select();
+        break;
+      case "chapters":
+        openChapterPicker();
+        break;
+      case "help":
+        element("shortcuts-button", HTMLButtonElement).click();
+        break;
+      case "previous-chapter":
+        await changeChapter(-1);
+        break;
+      case "next-chapter":
+        await changeChapter(1);
+        break;
+      case "previous-result":
+        await changeSearchResult(-1);
+        break;
+      case "next-result":
+        await changeSearchResult(1);
+        break;
+      case "auto-reading":
+        if (autoReadingToggle.disabled) {
+          throw new Error("请先打开一本有正文的书籍。");
+        }
+        autoReadingToggle.click();
+        break;
+      case "book-start":
+      case "book-end":
+        if (!readingBook) throw new Error("请先打开一本书。");
+        await openBook(
+          readingBook,
+          action === "book-start" ? 0 : readingBook.characters,
+        );
+        focusReading();
+        break;
+      case "line-up":
+        await scrollLine(-1);
+        break;
+      case "line-down":
+        await scrollLine(1);
+        break;
+      case "previous-page":
+        if (!previous.disabled) previous.click();
+        break;
+      case "next-page":
+        if (!next.disabled) next.click();
+        break;
+    }
+  });
 });
 
 let resizeTimer: ReturnType<typeof setTimeout>;

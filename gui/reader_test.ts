@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import {
   BACKGROUND_GRADIENT_DIRECTIONS,
   backgroundGradient,
+  chapterFocusIndex,
   chapterIndexAtOffset,
   DEFAULT_BACKGROUND_SETTINGS,
   findBoundary,
   formatPersonNames,
+  groupChapters,
   MAX_RENDER_CHARACTERS,
   offsetForProgress,
   pageForOffset,
@@ -17,6 +19,8 @@ import {
   readingLineShift,
   ReadingPacer,
   ReadingScrollMotion,
+  readingShortcut,
+  searchResultTarget,
   searchStart,
   sliceExcerpt,
   slicePage,
@@ -26,6 +30,170 @@ import {
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("reader shortcuts preserve editing, IME input and unrelated modifier combinations", () => {
+  const plain = {
+    key: "",
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+    isComposing: false,
+  };
+  for (
+    const [key, action] of [
+      ["ArrowLeft", "previous-chapter"],
+      ["ArrowRight", "next-chapter"],
+      ["Home", "book-start"],
+      ["End", "book-end"],
+    ]
+  ) {
+    const event = { ...plain, key, ctrlKey: true };
+    assert.equal(readingShortcut(event, false), action);
+    assert.equal(readingShortcut(event, true), undefined);
+  }
+  for (const [key, action] of [["f", "search"], ["G", "progress"]]) {
+    assert.equal(
+      readingShortcut({ ...plain, key, ctrlKey: true }, true),
+      action,
+    );
+  }
+  assert.equal(
+    readingShortcut({ ...plain, key: "c", altKey: true }, true),
+    "chapters",
+  );
+  assert.equal(readingShortcut({ ...plain, key: "F3" }, true), "next-result");
+  assert.equal(
+    readingShortcut({ ...plain, key: "F3", shiftKey: true }, true),
+    "previous-result",
+  );
+  for (const key of [" ", "?", "ArrowLeft", "ArrowUp", "PageDown"]) {
+    assert.ok(readingShortcut({ ...plain, key }, false));
+    assert.equal(readingShortcut({ ...plain, key }, true), undefined);
+  }
+  assert.equal(
+    readingShortcut({ ...plain, key: "?", shiftKey: true }, false),
+    "help",
+  );
+  for (
+    const overrides of [
+      { isComposing: true },
+      { metaKey: true },
+      { ctrlKey: true, altKey: true },
+      { ctrlKey: true, shiftKey: true },
+      { altKey: true },
+    ]
+  ) {
+    assert.equal(
+      readingShortcut({ ...plain, key: "f", ...overrides }, false),
+      undefined,
+    );
+  }
+});
+
+Deno.test("chapter focus follows visual rows across group headings and incomplete grids", () => {
+  const grid = Array.from({ length: 8 }, (_, index) => ({
+    left: index % 3 * 100,
+    top: Math.floor(index / 3) * 50,
+    width: 90,
+    height: 40,
+  }));
+  assert.equal(chapterFocusIndex(grid, 4, "ArrowUp"), 1);
+  assert.equal(chapterFocusIndex(grid, 4, "ArrowDown"), 7);
+  assert.equal(chapterFocusIndex(grid, 5, "ArrowDown"), 7);
+  assert.equal(chapterFocusIndex(grid, 7, "ArrowDown"), 7);
+  assert.equal(chapterFocusIndex(grid, 2, "ArrowUp"), 2);
+  assert.equal(chapterFocusIndex(grid, 3, "ArrowLeft"), 3);
+  assert.equal(chapterFocusIndex(grid, 2, "ArrowRight"), 2);
+  assert.equal(chapterFocusIndex(grid, 4, "ArrowLeft"), 3);
+  assert.equal(chapterFocusIndex(grid, 4, "ArrowRight"), 5);
+  assert.equal(chapterFocusIndex(grid, 7, "ArrowRight"), 7);
+  assert.equal(chapterFocusIndex(grid, 4, "Home"), 0);
+  assert.equal(chapterFocusIndex(grid, 4, "End"), 7);
+  const groups = [
+    { left: 0, top: 0, width: 290, height: 40 },
+    ...grid.slice(0, 4).map((item) => ({ ...item, top: item.top + 50 })),
+    { left: 0, top: 160, width: 290, height: 40 },
+    { left: 0, top: 210, width: 290, height: 40 },
+  ];
+  assert.equal(chapterFocusIndex(groups, 0, "ArrowDown"), 2);
+  assert.equal(chapterFocusIndex(groups, 3, "ArrowUp"), 0);
+  assert.equal(chapterFocusIndex(groups, 4, "ArrowDown"), 5);
+  assert.equal(chapterFocusIndex(groups, 5, "ArrowUp"), 4);
+  assert.equal(chapterFocusIndex(groups, 5, "ArrowDown"), 6);
+  assert.equal(chapterFocusIndex(groups, 5, "ArrowLeft"), 5);
+  assert.equal(chapterFocusIndex([groups[0]], 0, "ArrowDown"), 0);
+});
+
+Deno.test("chapter grouping strips single ancestor levels and preserves ordered descendants", () => {
+  const chapters = prepareBook(
+    "# 全书\n## 正文\n### 上篇\n#### 第一章\n##### 第一节\n#### 第二章\n### 下篇\n#### 第三章",
+  ).chapters;
+  const original = chapters.slice();
+  assert.deepEqual(groupChapters(chapters), [
+    chapters.slice(2, 6),
+    chapters.slice(6),
+  ]);
+  assert.deepEqual(chapters, original);
+  const chain = prepareBook("# 全书\n### 正文\n###### 唯一章节").chapters;
+  assert.deepEqual(groupChapters(chain), [[chain[2]]]);
+  assert.deepEqual(groupChapters([]), []);
+});
+
+Deno.test("chapter grouping keeps multiple top headings, flat chapters and leading lower headings", () => {
+  const volumes = prepareBook("# 上卷\n## 第一章\n# 下卷\n## 第二章").chapters;
+  assert.deepEqual(groupChapters(volumes), [
+    volumes.slice(0, 2),
+    volumes.slice(2),
+  ]);
+  const flat = prepareBook("第一章\n第二章\n第三章").chapters;
+  assert.deepEqual(groupChapters(flat), flat.map((chapter) => [chapter]));
+  const preface =
+    prepareBook("### 序言\n### 引子\n## 上篇\n### 第一章\n## 下篇").chapters;
+  assert.deepEqual(groupChapters(preface), [
+    preface.slice(0, 1),
+    preface.slice(1, 2),
+    preface.slice(2, 4),
+    preface.slice(4),
+  ]);
+  assert.deepEqual(groupChapters(flat.slice(0, 1)), [flat.slice(0, 1)]);
+});
+Deno.test("search result navigation crosses pages, starts at either end and stops at boundaries", () => {
+  const page = { offset: 50, limit: 50, total: 105, index: 0 };
+  assert.deepEqual(searchResultTarget(page, -1), { offset: 0, index: 49 });
+  assert.deepEqual(searchResultTarget({ ...page, index: 49 }, 1), {
+    offset: 100,
+    index: 0,
+  });
+  assert.deepEqual(searchResultTarget({ ...page, index: -1 }, 1), {
+    offset: 0,
+    index: 0,
+  });
+  assert.deepEqual(searchResultTarget({ ...page, index: -1 }, -1), {
+    offset: 100,
+    index: 4,
+  });
+  assert.equal(
+    searchResultTarget({ ...page, offset: 0, index: 0 }, -1),
+    undefined,
+  );
+  assert.equal(
+    searchResultTarget({ ...page, offset: 100, index: 4 }, 1),
+    undefined,
+  );
+  assert.equal(
+    searchResultTarget({ ...page, total: 0, index: -1 }, 1),
+    undefined,
+  );
+  assert.equal(
+    searchResultTarget({ ...page, total: 0, index: -1 }, -1),
+    undefined,
+  );
+  assert.deepEqual(searchResultTarget({ ...page, total: 100, index: -1 }, -1), {
+    offset: 50,
+    index: 49,
+  });
+});
 
 Deno.test("manual line scrolling follows laid-out lines and clamps at book edges", () => {
   const lines = [
@@ -547,16 +715,16 @@ Deno.test("compact text removes whitespace and maps paragraph markers to origina
   }]);
 });
 
-Deno.test("compact text keeps Markdown and chapter headings on separate lines", () => {
+Deno.test("compact text preserves only Markdown headings when Markdown titles are present", () => {
   const text =
     "开头正文。\r\n\r\n## 第一节\r\n　段 内😀。\n\n第一章 起始\n章内 正文。\n普通续行。\n# 尾声\n结束。";
   const book = prepareBook(text);
   const compact = readingCharacters(text, true, book.headings);
   assert.equal(
     compact.map((character) => character.value).join(""),
-    "开头正文。\n##第一节\n段内😀。\n第一章起始\n章内正文。■普通续行。\n#尾声\n结束。",
+    "开头正文。\n##第一节\n段内😀。■第一章起始■章内正文。■普通续行。\n#尾声\n结束。",
   );
-  assert.equal(compact.filter((character) => character.separator).length, 1);
+  assert.equal(compact.filter((character) => character.separator).length, 3);
   const original = Array.from(text);
   for (
     const character of compact.filter((character) => character.value === "\n")
@@ -578,7 +746,7 @@ Deno.test("compact text keeps Markdown and chapter headings on separate lines", 
         end: range.end - excerpt.start,
       })),
     ).map((character) => character.value).join(""),
-    "段内😀。\n第一章起始\n章内正文。■普通续行。\n#尾声\n结束。",
+    "段内😀。■第一章起始■章内正文。■普通续行。\n#尾声\n结束。",
   );
 });
 
@@ -668,13 +836,13 @@ Deno.test("reader page capacity uses all available font cells", () => {
 
 Deno.test("reader recognizes title and chapter lines with Unicode-safe cross-page ranges", () => {
   const text = Array.from(
-    "\n书😀名\n\n第一章 初见\n这里是正文。\n第二章离别\nChapter 3 Return\n# 尾声\n第一天只是普通正文。\n",
+    "\n书😀名\n\n第一章 初见\n这里是正文。\n第二章离别\nChapter 3 Return\n尾声\n第一天只是普通正文。\n",
   );
   const book = prepareBook(text.join(""));
   const ranges = book.headings;
   assert.deepEqual(
     ranges.map(({ start, end }) => text.slice(start, end).join("")),
-    ["书😀名", "第一章 初见", "第二章离别", "Chapter 3 Return", "# 尾声"],
+    ["书😀名", "第一章 初见", "第二章离别", "Chapter 3 Return", "尾声"],
   );
   const titleEnd = text.indexOf("\n", 1);
   assert.deepEqual(slicePage(book, 1, titleEnd + 1, 1).headings, []);
@@ -699,8 +867,6 @@ Deno.test("chapter directory preserves hierarchy and Unicode positions while exc
     "这是正文。",
     "Part II Return",
     "Chapter IV Home",
-    "# 尾声 #",
-    "### 回望",
   ];
   const text = lines.join("\r\n");
   const book = prepareBook(text);
@@ -712,10 +878,8 @@ Deno.test("chapter directory preserves hierarchy and Unicode positions while exc
       { title: "第一节 相逢", level: 3 },
       { title: "Part II Return", level: 1 },
       { title: "Chapter IV Home", level: 2 },
-      { title: "尾声", level: 1 },
-      { title: "回望", level: 3 },
     ].map((chapter, index) => {
-      const line = lines[[2, 3, 4, 6, 7, 8, 9][index]];
+      const line = lines[[2, 3, 4, 6, 7][index]];
       return {
         ...chapter,
         start: Array.from(text.slice(0, text.indexOf(line))).length,
@@ -729,6 +893,53 @@ Deno.test("chapter directory preserves hierarchy and Unicode positions while exc
   }
   assert.deepEqual(prepareBook("普通书名\n这是正文。\n普通短行").chapters, []);
   assert.deepEqual(prepareBook("").chapters, []);
+});
+
+Deno.test("Markdown chapter titles exclusively determine headings and levels throughout the book", () => {
+  const lines = [
+    "\uFEFF书😀名",
+    "书名：示例",
+    "第一卷 起始",
+    "Chapter IV Home",
+    "序言",
+    "# 第一章 起点 #",
+    "第二章 普通正文",
+    "## 书名：子章节",
+    "Part II Return",
+    "###### 最深层级",
+    `### ${"长标题".repeat(30)}`,
+  ];
+  const text = lines.join("\r\n");
+  const book = prepareBook(text);
+  const expected = [
+    { line: 5, title: "第一章 起点", level: 1 },
+    { line: 7, title: "书名：子章节", level: 2 },
+    { line: 9, title: "最深层级", level: 6 },
+    { line: 10, title: "长标题".repeat(30), level: 3 },
+  ];
+  assert.deepEqual(
+    book.chapters,
+    expected.map(({ line, title, level }) => ({
+      title,
+      level,
+      start: Array.from(text.slice(0, text.indexOf(lines[line]))).length,
+    })),
+  );
+  assert.deepEqual(
+    book.headings,
+    expected.map(({ line }, index) => ({
+      start: book.chapters[index].start,
+      end: book.chapters[index].start + Array.from(lines[line]).length +
+        (line === lines.length - 1 ? 0 : 1),
+    })),
+  );
+  const plain = prepareBook(
+    "第一章 起始\n#普通正文\n####### 超出层级\n第二章 后续",
+  );
+  assert.deepEqual(plain.chapters.map(({ title }) => title), [
+    "第一章 起始",
+    "第二章 后续",
+  ]);
 });
 
 Deno.test("current chapter follows the page start across chapter boundaries and navigation directions", () => {

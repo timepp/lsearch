@@ -4,6 +4,116 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export function readingShortcut(
+  event: {
+    key: string;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    metaKey: boolean;
+    isComposing: boolean;
+  },
+  editing: boolean,
+) {
+  if (event.isComposing || event.metaKey) return;
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (key === "f") return "search";
+    if (key === "g") return "progress";
+    if (editing) return;
+    if (key === "arrowleft") return "previous-chapter";
+    if (key === "arrowright") return "next-chapter";
+    if (key === "home") return "book-start";
+    if (key === "end") return "book-end";
+  }
+  if (event.altKey && !event.ctrlKey && !event.shiftKey && key === "c") {
+    return "chapters";
+  }
+  if (event.ctrlKey || event.altKey) return;
+  if (key === "f3") return event.shiftKey ? "previous-result" : "next-result";
+  if (editing) return;
+  if (key === "?") return "help";
+  if (event.shiftKey) return;
+  switch (key) {
+    case " ":
+      return "auto-reading";
+    case "arrowup":
+      return "line-up";
+    case "arrowdown":
+      return "line-down";
+    case "arrowleft":
+    case "pageup":
+      return "previous-page";
+    case "arrowright":
+    case "pagedown":
+      return "next-page";
+  }
+}
+
+export function chapterFocusIndex(
+  items: readonly {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }[],
+  index: number,
+  key: string,
+): number {
+  if (!items[index]) return index;
+  if (key === "Home") return 0;
+  if (key === "End") return items.length - 1;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key)) {
+    return index;
+  }
+  const current = items[index];
+  const horizontal = key === "ArrowLeft" || key === "ArrowRight";
+  const backwards = key === "ArrowLeft" || key === "ArrowUp";
+  let target = index;
+  let nearest = Infinity;
+  let alignment = Infinity;
+  for (const [candidate, item] of items.entries()) {
+    const distance = horizontal
+      ? backwards ? current.left - item.left : item.left - current.left
+      : backwards
+      ? current.top - item.top
+      : item.top - current.top;
+    const eligible = horizontal
+      ? item.top < current.top + current.height &&
+        item.top + item.height > current.top &&
+        (backwards
+          ? item.left + item.width <= current.left
+          : item.left >= current.left + current.width)
+      : backwards
+      ? item.top + item.height <= current.top
+      : item.top >= current.top + current.height;
+    if (!eligible) continue;
+    const crossDistance = horizontal
+      ? Math.abs(item.top + item.height / 2 - current.top - current.height / 2)
+      : Math.abs(item.left + item.width / 2 - current.left - current.width / 2);
+    if (
+      distance < nearest || (distance === nearest && crossDistance < alignment)
+    ) {
+      target = candidate;
+      nearest = distance;
+      alignment = crossDistance;
+    }
+  }
+  return target;
+}
+
+export function searchResultTarget(
+  page: { offset: number; limit: number; total: number; index: number },
+  direction: -1 | 1,
+): { offset: number; index: number } | undefined {
+  const absolute = page.index < 0
+    ? direction === 1 ? 0 : page.total - 1
+    : page.offset + page.index + direction;
+  if (absolute < 0 || absolute >= page.total) return;
+  const offset = Math.floor(absolute / page.limit) * page.limit;
+  return { offset, index: absolute - offset };
+}
+
 export interface AutoReadingSettings {
   mode: "page" | "scroll";
   speed: number;
@@ -489,12 +599,33 @@ export function viewportPageSize(
 }
 
 const chapterHeading =
-  /^(?:(?:正文\s+)?第[0-9０-９一二三四五六七八九十百千万零〇两壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回卷部篇集].*|(?:序章|序言|前言|引子|楔子|序幕|终章|尾声|后记|番外)(?:[\s：:、].*)?|(?:chapter|book|part)\s+[0-9ivxlcdm]+\b.*|#{1,6}\s+\S.*|(?:书名|标题)[：:].+)$/iu;
+  /^(?:(?:正文\s+)?第[0-9０-９一二三四五六七八九十百千万零〇两壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回卷部篇集].*|(?:序章|序言|前言|引子|楔子|序幕|终章|尾声|后记|番外)(?:[\s：:、].*)?|(?:chapter|book|part)\s+[0-9ivxlcdm]+\b.*|(?:书名|标题)[：:].+)$/iu;
 
 export interface Chapter {
   title: string;
   start: number;
   level: number;
+}
+
+export function groupChapters(chapters: readonly Chapter[]): Chapter[][] {
+  const levels = [...new Set(chapters.map((chapter) => chapter.level))]
+    .sort((a, b) => a - b);
+  let visibleLevel = levels[0];
+  for (const level of levels) {
+    visibleLevel = level;
+    if (chapters.filter((chapter) => chapter.level === level).length > 1) break;
+  }
+  const groups: Chapter[][] = [];
+  let group: Chapter[] | undefined;
+  for (const chapter of chapters) {
+    if (chapter.level < visibleLevel) continue;
+    if (!group || chapter.level <= group[0].level) {
+      group = [];
+      groups.push(group);
+    }
+    group.push(chapter);
+  }
+  return groups;
 }
 
 export function chapterIndexAtOffset(
@@ -516,9 +647,23 @@ export function prepareBook(text: string) {
   let offset = 0;
   let firstText = -1;
   let lineStart = 0;
+  let markdownOnly = false;
   function addHeading(lineEnd: number): void {
-    if (lineEnd - lineStart <= 80) {
-      const line = text.slice(offsets[lineStart], offsets[lineEnd]).trim();
+    const line = text.slice(offsets[lineStart], offsets[lineEnd]).trim();
+    const markdown = /^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?$/u.exec(line);
+    if (markdown) {
+      if (!markdownOnly) {
+        headings.length = 0;
+        chapters.length = 0;
+        markdownOnly = true;
+      }
+      headings.push({ start: lineStart, end: lineEnd });
+      chapters.push({
+        title: markdown[2],
+        start: lineStart,
+        level: markdown[1].length,
+      });
+    } else if (!markdownOnly && lineEnd - lineStart <= 80) {
       const title = firstText >= lineStart && firstText < lineEnd &&
         !/[。！？!?；;，,]/u.test(line);
       const chapter = chapterHeading.test(line);
@@ -526,17 +671,15 @@ export function prepareBook(text: string) {
         headings.push({ start: lineStart, end: lineEnd });
       }
       if (chapter && !/^(?:书名|标题)[：:]/u.test(line)) {
-        const markdown = /^(#{1,6})\s+(.+?)(?:\s+#+)?$/u.exec(line);
-        const level = markdown
-          ? markdown[1].length
-          : /^(?:(?:正文\s+)?第[^章节回卷部篇集]+[卷部篇]|(?:book|part)\s)/iu
+        const level =
+          /^(?:(?:正文\s+)?第[^章节回卷部篇集]+[卷部篇]|(?:book|part)\s)/iu
               .test(line)
-          ? 1
-          : /^(?:正文\s+)?第[^章节回卷部篇集]+节/u.test(line)
-          ? 3
-          : 2;
+            ? 1
+            : /^(?:正文\s+)?第[^章节回卷部篇集]+节/u.test(line)
+            ? 3
+            : 2;
         chapters.push({
-          title: markdown ? markdown[2] : line,
+          title: line,
           start: lineStart,
           level,
         });
