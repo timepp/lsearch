@@ -51,6 +51,8 @@ function fakeOllama() {
   const state = {
     digest: "gui-test-digest",
     modelPresent: true,
+    pulls: 0,
+    pullFails: false,
     inputs,
   };
   globalThis.fetch = (url, options) => {
@@ -60,6 +62,20 @@ function fakeOllama() {
           ? [{ name: MODEL, digest: state.digest }]
           : [],
       }));
+    }
+    if (String(url).endsWith("/api/pull")) {
+      assert.deepEqual(JSON.parse(String(options?.body)), {
+        model: MODEL,
+        stream: false,
+      });
+      state.pulls++;
+      if (state.pullFails) {
+        return Promise.resolve(
+          new Response("download failed", { status: 503 }),
+        );
+      }
+      state.modelPresent = true;
+      return Promise.resolve(Response.json({ status: "success" }));
     }
     assert.ok(String(url).endsWith("/api/embed"));
     const { input } = JSON.parse(String(options?.body));
@@ -608,6 +624,56 @@ Deno.test("GUI whole-book transfer is bounded by UTF-8 bytes at 10 MiB", async (
     });
   } finally {
     db.close();
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("GUI semantic setup requests browser consent and resumes search after downloading the model", async () => {
+  const data = await fixture(["这是缓存中的书籍。"]);
+  const mock = fakeOllama();
+  try {
+    const index = await openIndex(undefined, data.database);
+    try {
+      await semanticSearch(index, "建缓存");
+    } finally {
+      index.db.close();
+    }
+    mock.state.inputs.length = 0;
+    const cached = Deno.readFileSync(data.database);
+    const api = createAPI(data.database);
+    const options: SearchOptions = { ...keyword, mode: "semantic" };
+    const prompts: string[] = [];
+    const confirm = (message: string) => {
+      prompts.push(message);
+      return Promise.resolve(true);
+    };
+    await api.search(keyword, confirm);
+    await api.search(options, confirm);
+    assert.equal(prompts.length, 0);
+    mock.state.inputs.length = 0;
+    mock.state.modelPresent = false;
+    await assert.rejects(
+      () => api.search(options, () => Promise.resolve(false)),
+      /cancelled/u,
+    );
+    assert.equal(mock.state.pulls, 0);
+    assert.equal(mock.state.inputs.length, 0);
+    mock.state.pullFails = true;
+    await assert.rejects(() => api.search(options, confirm), /503/u);
+    assert.equal(mock.state.inputs.length, 0);
+    mock.state.pullFails = false;
+    const response = await api.search(options, confirm);
+    assert.equal(response.total, 1);
+    assert.equal(response.results[0].score, 1);
+    assert.equal(prompts.length, 2);
+    assert.ok(
+      prompts.every((message) => message.includes(`Download ${MODEL}`)),
+    );
+    assert.equal(mock.state.pulls, 2);
+    assert.deepEqual(mock.state.inputs.map((input) => input.length), [1]);
+    assert.deepEqual(Deno.readFileSync(data.database), cached);
+  } finally {
+    mock.restore();
     Deno.removeSync(data.directory, { recursive: true });
   }
 });

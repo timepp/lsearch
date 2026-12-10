@@ -951,7 +951,15 @@ async function search(options: SearchOptions): Promise<void> {
         ...history.filter((entry) => entry !== options.query),
       ]),
     );
-    const response = await api.search(options);
+    const response = await api.search(options, (message) => {
+      const accepted = globalThis.confirm(`语义搜索环境准备\n\n${message}`);
+      if (accepted) {
+        searchButton.textContent = "准备环境中…";
+        element("result-count", HTMLParagraphElement).textContent =
+          "正在准备 Ollama 和 Qwen，首次安装或下载可能需要数分钟，请留意系统安装提示。";
+      }
+      return Promise.resolve(accepted);
+    });
     const received = performance.now();
     if (
       options.mode === "quote" && options.offset === 0 && response.total === 1

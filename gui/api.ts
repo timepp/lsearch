@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { type Index, type TextRange } from "../lsearch.ts";
 import { createLibrary, searchLibrary, type StoredBook } from "../library.ts";
+import { ensureOllama } from "../ollama.ts";
 import {
   CLIENT_BOOK_LIMIT,
   PAGE_SIZE,
@@ -187,7 +188,10 @@ export function createAPI(database: string) {
       };
     },
 
-    async search(options: SearchOptions) {
+    async search(
+      options: SearchOptions,
+      confirmSetup?: (message: string) => Promise<boolean>,
+    ) {
       const started = performance.now();
       if (!options.query.trim()) throw new Error("请输入搜索内容。");
       if (!["keyword", "semantic", "quote"].includes(options.mode)) {
@@ -204,6 +208,7 @@ export function createAPI(database: string) {
       if (options.mode === "semantic") {
         positiveInteger(options.window, "--window");
         positiveInteger(options.topK, "--top-k");
+        if (confirmSetup) await ensureOllama({ confirm: confirmSetup });
       }
       const opened = performance.now();
       const matches = await searchLibrary(library, options);

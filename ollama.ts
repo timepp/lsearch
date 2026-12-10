@@ -291,7 +291,10 @@ export async function installedModelDigest(host = systemHost): Promise<string> {
   return modelDigest(model);
 }
 
-export async function ensureOllama(host = systemHost): Promise<string> {
+export async function ensureOllama(
+  overrides: Partial<SetupHost> = {},
+): Promise<string> {
+  const host = { ...systemHost, ...overrides };
   async function consent(message: string): Promise<void> {
     if (!await host.confirm(message)) {
       throw new Error("Setup cancelled; semantic search stopped.");
