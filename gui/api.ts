@@ -83,11 +83,25 @@ export interface SearchDistribution {
 export type { ReadingPosition } from "./storage.ts";
 
 export function createAPI(database: string, dataDirectory?: string) {
-  const library = createLibrary(database);
+  const library = createLibrary(database, true);
   const { path } = library;
   let cachedBook:
     | { id: number; sha256: string; prepared: PreparedBook }
     | undefined;
+
+  function bookInfo(book: StoredBook, pageSize = PAGE_SIZE) {
+    const { id, title, path, aliases, sha256, bytes, characters } = book;
+    return {
+      id,
+      title,
+      path,
+      aliases,
+      sha256,
+      bytes,
+      characters,
+      pages: Math.max(1, Math.ceil(characters / pageSize)),
+    };
+  }
 
   function content(db: Index["db"], book: StoredBook) {
     const row = db.prepare(`
@@ -177,21 +191,28 @@ export function createAPI(database: string, dataDirectory?: string) {
       positiveInteger(pageSize, "Page size");
       return {
         path,
+        lazyDirectory: library.lazyDirectory,
         pageSize,
         books: library.refresh().map((book) => {
-          const { id, title, path, aliases, sha256, bytes, characters } = book;
+          if (book.sha256 !== undefined) return bookInfo(book, pageSize);
+          const { id, title, path, aliases } = book;
           return {
             id,
             title,
             path,
             aliases,
-            sha256,
-            bytes,
-            characters,
-            pages: Math.max(1, Math.ceil(characters / pageSize)),
+            sha256: undefined,
+            bytes: undefined,
+            characters: undefined,
+            pages: undefined,
           };
         }),
       };
+    },
+
+    getBookMetadata(contentId: number) {
+      positiveInteger(contentId, "Book ID");
+      return bookInfo(library.book(contentId));
     },
 
     getBook(contentId: number) {
@@ -345,6 +366,7 @@ export function createAPI(database: string, dataDirectory?: string) {
 
 export type BackendAPI = ReturnType<typeof createAPI>;
 export type Library = ReturnType<BackendAPI["getLibrary"]>;
-export type Book = Library["books"][number];
+export type LibraryBook = Library["books"][number];
+export type Book = ReturnType<BackendAPI["getBookMetadata"]>;
 export type BookPage = ReturnType<BackendAPI["getPage"]>;
 export type BookExcerpt = ReturnType<BackendAPI["getExcerpt"]>;

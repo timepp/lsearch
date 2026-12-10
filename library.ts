@@ -27,6 +27,15 @@ export interface StoredBook extends SEBMetadata {
   seb: boolean;
 }
 
+type PendingBook = Omit<StoredBook, keyof SEBMetadata> & {
+  title: string;
+  sha256?: undefined;
+  bytes?: undefined;
+  characters?: undefined;
+};
+
+export type LibraryEntry = StoredBook | PendingBook;
+
 export interface LibraryMatch extends TextRange {
   source: IndexedSource & { title: string };
   occurrences?: TextRange[];
@@ -45,16 +54,20 @@ export async function searchLibrary(
   },
 ): Promise<LibraryMatch[]> {
   const selected = options.contentId === undefined
-    ? library.books()
+    ? library.entries()
     : [library.book(options.contentId)];
   const matches: LibraryMatch[] = [];
+  const seen = new Set<string>();
   let preparedQuery: SemanticQuery | undefined;
   const query = options.mode === "quote"
     ? [[options.query]]
     : options.mode === "keyword"
     ? parseQuery(options.query)
     : undefined;
-  for (const stored of selected) {
+  for (const entry of selected) {
+    const stored = library.book(entry.id);
+    if (seen.has(stored.sha256)) continue;
+    seen.add(stored.sha256);
     const db = library.open(stored);
     try {
       const row = db.prepare("SELECT body, sha256 FROM content WHERE id = ?")
@@ -124,14 +137,15 @@ export async function searchLibrary(
   return matches;
 }
 
-export function createLibrary(input: string) {
+export function createLibrary(input: string, lazyDirectory = false) {
   const path = resolve(input);
   const directory = Deno.statSync(path).isDirectory;
   const seb = directory || extname(path).toLocaleLowerCase() === ".seb";
   const ids = new Map<string, number>();
-  let books: StoredBook[] = [];
+  lazyDirectory = lazyDirectory && directory;
+  let books: LibraryEntry[] = [];
 
-  function refresh(): StoredBook[] {
+  function refresh(): LibraryEntry[] {
     if (!seb) {
       const index = openCachedIndex(path);
       try {
@@ -158,6 +172,25 @@ export function createLibrary(input: string) {
           )
           .map((entry) => join(path, entry.name)).sort()
         : [path];
+      if (lazyDirectory) {
+        books = paths.map((file) => {
+          let id = ids.get(file);
+          if (id === undefined) {
+            id = ids.size + 1;
+            ids.set(file, id);
+          }
+          return {
+            id,
+            title: basename(file, extname(file)),
+            path: file,
+            aliases: [],
+            database: file,
+            contentId: 1,
+            seb: true,
+          };
+        });
+        return books;
+      }
       const contents = new Map<string, StoredBook>();
       for (const file of paths) {
         const db = openSEB(file);
@@ -196,15 +229,25 @@ export function createLibrary(input: string) {
     if (!found) {
       throw new Error("Book is missing from this library. Reload the library.");
     }
-    return found;
+    if (found.sha256 !== undefined) return found;
+    const db = openSEB(found.path);
+    try {
+      const loaded = { ...found, ...readSEBMetadata(db) };
+      books[books.indexOf(found)] = loaded;
+      return loaded;
+    } finally {
+      db.close();
+    }
   }
 
   refresh();
   return {
     path,
+    lazyDirectory,
     refresh,
     book,
-    books: () => books,
+    entries: () => books,
+    books: () => books.map((entry) => book(entry.id)),
     open: (book: StoredBook, readOnly = true) => {
       if (!readOnly && !Deno.statSync(book.database).isFile) {
         throw new Error(`Not a book database: ${book.database}`);

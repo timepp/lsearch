@@ -92,7 +92,7 @@ Deno.test("person alias groups travel with SEB files and survive export and rebu
   const mock = fakeOllama();
   try {
     const shared = createAPI(data.database);
-    const book = shared.getLibrary().books[0];
+    const book = shared.getBookMetadata(shared.getLibrary().books[0].id);
     const names = ["张三/三哥/张公子", "李四"];
     assert.deepEqual(shared.getPersonNames(book.id).names, []);
     shared.setPersonNames(book.id, book.sha256, names);
@@ -106,7 +106,7 @@ Deno.test("person alias groups travel with SEB files and survive export and rebu
     );
     const [path] = exportSEB(data.database, data.directory);
     const single = createAPI(path);
-    const stored = single.getLibrary().books[0];
+    const stored = single.getBookMetadata(single.getLibrary().books[0].id);
     assert.deepEqual(single.getPersonNames(stored.id).names, names);
     const updated = ["张三/三哥", "李四/老李"];
     single.setPersonNames(stored.id, stored.sha256, updated);
@@ -122,7 +122,7 @@ Deno.test("person alias groups travel with SEB files and survive export and rebu
     const rebuilt = createAPI(path);
     assert.deepEqual(rebuilt.getPersonNames(1).names, updated);
     assert.notEqual(rebuilt.getBook(1).sha256, stored.sha256);
-    rebuilt.setPersonNames(1, rebuilt.getLibrary().books[0].sha256, []);
+    rebuilt.setPersonNames(1, rebuilt.getBookMetadata(1).sha256, []);
     assert.deepEqual(createAPI(path).getPersonNames(1).names, []);
   } finally {
     mock.restore();
@@ -235,8 +235,8 @@ Deno.test("SEB file and directory readers retain keyword, bookmark, chapter and 
     const api = createAPI(data.directory);
     const library = api.getLibrary(7);
     assert.equal(library.books.length, 3);
-    const book = library.books.find((book) =>
-      book.sha256 === shared.getLibrary().books[0].sha256
+    const book = library.books.map((book) => api.getBookMetadata(book.id)).find(
+      (book) => book.sha256 === shared.getLibrary().books[0].sha256,
     )!;
     assert.equal(api.getBook(book.id).text, body);
     assert.equal(
@@ -251,9 +251,8 @@ Deno.test("SEB file and directory readers retain keyword, bookmark, chapter and 
       reader: ReturnType<typeof createAPI>,
       matches: Awaited<ReturnType<typeof api.search>>,
     ) => {
-      const books = reader.getLibrary().books;
       return matches.results.map((match) => ({
-        sha256: books.find((book) => book.id === match.contentId)!.sha256,
+        sha256: reader.getBookMetadata(match.contentId).sha256,
         start: match.start,
         end: match.end,
         ranges: match.ranges,
@@ -285,16 +284,21 @@ Deno.test("SEB file and directory readers retain keyword, bookmark, chapter and 
     const duplicate = api.getLibrary().books.find((value) =>
       value.id === book.id
     )!;
-    assert.equal(api.getLibrary().books.length, 3);
-    assert.equal(duplicate.aliases.length, 1);
+    assert.equal(api.getLibrary().books.length, 4);
+    assert.equal(duplicate.aliases.length, 0);
+    assert.equal(
+      (await api.search(keyword)).total,
+      (await shared.search(keyword)).total,
+    );
     Deno.removeSync(alias);
     const moved = join(data.directory, "renamed.seb");
     Deno.renameSync(book.path, moved);
-    assert.equal(
-      api.getLibrary().books.find((value) => value.sha256 === book.sha256)?.id,
-      book.id,
-    );
-    assert.equal(api.getBook(book.id).text, body);
+    const renamed = api.getLibrary().books.find((value) =>
+      value.path === moved
+    )!;
+    assert.notEqual(renamed.id, book.id);
+    assert.equal(api.getBookMetadata(renamed.id).sha256, book.sha256);
+    assert.equal(api.getBook(renamed.id).text, body);
     Deno.removeSync(moved);
     api.getLibrary();
     assert.throws(() => api.getBook(book.id), /missing/u);
@@ -308,7 +312,62 @@ Deno.test("SEB file and directory readers retain keyword, bookmark, chapter and 
       () => createAPI(invalid),
       /Unsupported semantic ebook format/u,
     );
-    assert.throws(() => api.getLibrary(), /Unsupported semantic ebook format/u);
+    const pending = api.getLibrary().books[0];
+    assert.equal(pending.path, invalid);
+    assert.throws(
+      () => api.getBookMetadata(pending.id),
+      /Unsupported semantic ebook format/u,
+    );
+  } finally {
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("directory listing and scoped search leave unreadable SEB files unopened", async () => {
+  const data = await fixture(["第一章\n命中。"]);
+  try {
+    const [local] = exportSEB(data.database, data.directory);
+    const online = join(data.directory, "online.seb");
+    Deno.copyFileSync(local, online);
+    const script = join(data.directory, "check.ts");
+    Deno.writeTextFileSync(
+      script,
+      `
+import assert from "node:assert/strict";
+import { createAPI } from ${
+        JSON.stringify(new URL("./api.ts", import.meta.url).href)
+      };
+const api = createAPI(${JSON.stringify(data.directory)});
+for (let refresh = 0; refresh < 2; refresh++) {
+  const library = api.getLibrary();
+  assert.equal(library.lazyDirectory, true);
+  assert.equal(library.books.length, 2);
+  assert.ok(library.books.every(book => book.sha256 === undefined));
+}
+const books = api.getLibrary().books;
+const online = books.find(book => book.path === ${JSON.stringify(online)});
+assert.throws(() => api.getBookMetadata(online.id), /Requires read access/);
+const local = books.find(book => book.path === ${JSON.stringify(local)});
+assert.equal(api.getBookMetadata(local.id).characters, 7);
+assert.equal(api.getBook(local.id).text, "第一章\\n命中。");
+const options = ${JSON.stringify(keyword)};
+const matches = await api.search({ ...options, contentId: local.id });
+assert.equal(matches.total, 1);
+await assert.rejects(() => api.search(options), /Requires read access/);
+`,
+    );
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--no-prompt",
+        "--allow-read",
+        `--deny-read=${online}`,
+        script,
+      ],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert.equal(result.code, 0, new TextDecoder().decode(result.stderr));
   } finally {
     Deno.removeSync(data.directory, { recursive: true });
   }
@@ -339,7 +398,9 @@ Deno.test("SEB multi-book semantic search embeds the query once and preserves gl
     assert.equal(mock.state.inputs[0].length, 1);
     assert.equal(actual.total, 3);
     const sharedBooks = shared.getLibrary().books;
-    const books = api.getLibrary().books;
+    const books = api.getLibrary().books.map((book) =>
+      api.getBookMetadata(book.id)
+    );
     assert.deepEqual(
       actual.results.map((
         match,
@@ -477,9 +538,7 @@ Deno.test("GUI result pagination and empty books retain exact boundaries", async
     assert.equal(first.distributions.length, 1);
     const distribution = first.distributions[0];
     assert.equal(distribution.total, 55);
-    const characters = api.getLibrary().books.find((book) =>
-      book.id === distribution.contentId
-    )!.characters;
+    const characters = api.getBookMetadata(distribution.contentId).characters;
     for (const match of second.results) {
       const bin = Math.floor(
         match.start / characters * distribution.bins.length,

@@ -6,6 +6,7 @@ import type {
   Book,
   BookExcerpt,
   Library,
+  LibraryBook,
   ReadingPosition,
   SearchDistribution,
   SearchOptions,
@@ -847,14 +848,18 @@ function renderBooks(): void {
       )
     ) ?? [];
   element("book-count", HTMLParagraphElement).textContent =
-    `${visible.length} / ${library?.books.length ?? 0} 本书 · 相同内容合并展示`;
+    `${visible.length} / ${library?.books.length ?? 0} 本书 · ${
+      library?.lazyDirectory ? "按需读取" : "相同内容合并展示"
+    }`;
   books.replaceChildren();
   for (const book of visible) {
     const button = item(
       book.title,
-      `${book.characters.toLocaleString()} 字符${
-        book.aliases.length ? ` · ${book.aliases.length + 1} 个路径` : ""
-      }`,
+      `${
+        book.characters === undefined
+          ? "点击加载"
+          : `${book.characters.toLocaleString()} 字符`
+      }${book.aliases.length ? ` · ${book.aliases.length + 1} 个路径` : ""}`,
       book.path,
     );
     button.title = [book.path, ...book.aliases].join("\n");
@@ -988,12 +993,22 @@ async function navigate(
 }
 
 async function openBook(
-  book: Book,
-  offset = readingPositions.get(book.sha256) ?? 0,
+  entry: LibraryBook,
+  offset?: number,
   match?: SearchResult,
 ): Promise<void> {
   pauseAutoReading();
-  if (await navigate(book, offset, match)) previousStarts = [];
+  const request = ++navigationRequest;
+  const book = await api.getBookMetadata(entry.id);
+  if (request !== navigationRequest) return;
+  Object.assign(entry, book);
+  if (
+    await navigate(
+      book,
+      offset ?? readingPositions.get(book.sha256) ?? 0,
+      match,
+    )
+  ) previousStarts = [];
 }
 
 async function changePage(
@@ -1383,7 +1398,8 @@ async function loadLibrary(): Promise<void> {
   if (
     cachedBook &&
     !library.books.some((book) =>
-      book.id === cachedBook?.id && book.sha256 === cachedBook.sha256
+      book.id === cachedBook?.id &&
+      (book.sha256 === undefined || book.sha256 === cachedBook.sha256)
     )
   ) cachedBook = undefined;
   const database = element("database", HTMLParagraphElement);
@@ -1412,7 +1428,8 @@ async function loadLibrary(): Promise<void> {
   if (
     readingBook &&
     !library.books.some((book) =>
-      book.id === readingBook?.id && book.sha256 === readingBook.sha256
+      book.id === readingBook?.id &&
+      (book.sha256 === undefined || book.sha256 === readingBook.sha256)
     )
   ) {
     hideSelectionToolbar();
@@ -2036,7 +2053,7 @@ await run(async () => {
       readingPositions.set(position.sha256, position.offset);
     }
   }
-  if (!readingBook) {
+  if (!readingBook && !library?.lazyDirectory) {
     lastPositionBook = savedReading.lastBook;
     const lastBook = library?.books.find((book) =>
       book.sha256 === savedReading.lastBook
