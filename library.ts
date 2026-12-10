@@ -12,10 +12,12 @@ import {
 } from "./lsearch.ts";
 import { openSEB, readSEBMetadata, type SEBMetadata } from "./seb.ts";
 import {
-  compareSemanticMatches,
+  parseSemanticQuery,
   prepareSemanticQuery,
+  rankSemanticCandidates,
+  type SemanticCandidate,
+  semanticCandidates,
   type SemanticQuery,
-  semanticSearch,
 } from "./semantic.ts";
 
 export interface StoredBook extends SEBMetadata {
@@ -49,6 +51,7 @@ export async function searchLibrary(
     mode: "keyword" | "semantic" | "quote";
     contentId?: number;
     window: number;
+    chunkSize?: number;
     topK: number;
     verbose?: boolean;
   },
@@ -58,6 +61,11 @@ export async function searchLibrary(
     : [library.book(options.contentId)];
   const matches: LibraryMatch[] = [];
   const seen = new Set<string>();
+  const stages = options.mode === "semantic"
+    ? parseSemanticQuery(options.query)
+    : [];
+  const candidates: SemanticCandidate[][] = stages.flat().map(() => []);
+  const sources = new Map<number, LibraryMatch["source"]>();
   let preparedQuery: SemanticQuery | undefined;
   const query = options.mode === "quote"
     ? [[options.query]]
@@ -92,8 +100,10 @@ export async function searchLibrary(
           options.query,
           options.window,
           true,
+          options.chunkSize,
         );
-        matches.push(...(await semanticSearch(
+        sources.set(source.id, source);
+        const found = await semanticCandidates(
           {
             db,
             path: stored.database,
@@ -102,12 +112,18 @@ export async function searchLibrary(
           options.query,
           {
             window: options.window,
+            chunkSize: options.chunkSize,
             topK: options.topK,
             cachedOnly: true,
             preparedQuery,
             verbose: options.verbose,
           },
-        )).map((match) => ({ ...match, source })));
+        );
+        for (const [clause, results] of found.entries()) {
+          candidates[clause].push(
+            ...results.map((match) => ({ ...match, source })),
+          );
+        }
       } else if (query) {
         matches.push(
           ...nearbyMatches(
@@ -123,16 +139,9 @@ export async function searchLibrary(
     }
   }
   if (options.mode === "semantic") {
-    matches.sort((a, b) => {
-      if (a.score === undefined || b.score === undefined) {
-        throw new Error("Semantic results must include similarity scores.");
-      }
-      return compareSemanticMatches({ ...b, score: b.score }, {
-        ...a,
-        score: a.score,
-      });
-    });
-    matches.splice(options.topK);
+    return rankSemanticCandidates(candidates, stages, options.topK).map(
+      (match) => ({ ...match, source: sources.get(match.source.id)! }),
+    );
   }
   return matches;
 }

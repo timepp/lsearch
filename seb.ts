@@ -1,10 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { Buffer } from "node:buffer";
 import { basename, dirname, extname, join, parse, resolve } from "node:path";
-import { openCachedIndex, openIndex, readSourceFile } from "./lsearch.ts";
+import {
+  type IndexedSource,
+  openCachedIndex,
+  readSourceFile,
+} from "./lsearch.ts";
 import {
   buildSemanticIndex,
   createSemanticSchema,
+  DEFAULT_CHUNK_SIZE,
   SEMANTIC_INSTRUCTION,
   semanticProfile,
 } from "./semantic.ts";
@@ -153,10 +158,62 @@ function copySemanticCache(
   }
 }
 
+function initializeSEB(
+  db: DatabaseSync,
+  title: string,
+  source: Pick<IndexedSource, "sha256" | "body">,
+): void {
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    PRAGMA application_id = ${APPLICATION_ID};
+    PRAGMA user_version = ${FORMAT_VERSION};
+    BEGIN IMMEDIATE;
+    CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE content (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      title TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      body TEXT NOT NULL,
+      bytes INTEGER NOT NULL CHECK (bytes >= 0),
+      characters INTEGER NOT NULL CHECK (characters >= 0)
+    );
+  `);
+  createSemanticSchema(db);
+  const metadata = db.prepare("INSERT INTO metadata VALUES (?, ?)");
+  metadata.run("query_instruction", SEMANTIC_INSTRUCTION);
+  metadata.run("offset_unit", "unicode-code-point");
+  db.prepare("INSERT INTO content VALUES (1, ?, ?, ?, ?, ?)").run(
+    title,
+    source.sha256,
+    source.body,
+    Buffer.byteLength(source.body, "utf8"),
+    Array.from(source.body).length,
+  );
+}
+
+function writeSEB(
+  path: string,
+  title: string,
+  source: IndexedSource,
+  cache: DatabaseSync,
+): void {
+  const db = new DatabaseSync(path);
+  try {
+    initializeSEB(db, title, source);
+    copySemanticCache(cache, source.id, db, 1);
+    const names = readBookNames(cache, source.id);
+    if (names) writeBookNames(db, 1, names);
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+
 export async function indexSEB(
   filename: string,
   window = 1,
   verbose = false,
+  chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<string> {
   const source = Deno.realPathSync(filename);
   if (
@@ -175,11 +232,10 @@ export async function indexSEB(
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
-  let temporary: string | undefined;
   try {
     const metadata = existing ? readSEBMetadata(existing) : undefined;
     const currentSource = await readSourceFile(source);
-    const profile = await semanticProfile(window, false);
+    const profile = await semanticProfile(window, false, chunkSize);
     if (
       existing && metadata?.sha256 === currentSource.sha256 &&
       metadata.title === parse(source).name &&
@@ -191,39 +247,48 @@ export async function indexSEB(
         db: existing,
         path: destination,
         sources: [{ ...currentSource, id: 1, aliases: [], reused: true }],
-      }, { window, verbose, cachedOnly: true, profile });
+      }, { window, chunkSize, verbose, cachedOnly: true, profile });
       console.error(`Semantic ebook reused: ${destination}`);
       return destination;
     }
-    temporary = Deno.makeTempDirSync({
-      dir: dirname(source),
-      prefix: ".lsearch-",
-    });
-    const database = join(temporary, "index.db");
-    const index = await openIndex(source, database);
+    const db = new DatabaseSync(":memory:");
     try {
-      const current = index.sources[0];
+      initializeSEB(db, parse(source).name, currentSource);
+      const current = {
+        ...currentSource,
+        id: 1,
+        aliases: [],
+        reused: false,
+      };
       if (existing) {
         const names = readBookNames(existing, 1);
-        if (names) writeBookNames(index.db, current.id, names);
+        if (names) writeBookNames(db, 1, names);
       }
-      const sameContent = metadata?.sha256 === current.sha256;
+      const sameContent = metadata?.sha256 === currentSource.sha256;
       if (existing && sameContent) {
-        copySemanticCache(existing, 1, index.db, current.id);
+        copySemanticCache(existing, 1, db, 1);
       }
-      await buildSemanticIndex(index, { window, verbose, profile });
+      await buildSemanticIndex({
+        db,
+        path: destination,
+        sources: [current],
+      }, { window, chunkSize, verbose, profile });
+      db.exec("COMMIT");
+      existing?.close();
+      existing = undefined;
+      Deno.openSync(destination, {
+        write: true,
+        create: true,
+        truncate: true,
+      }).close();
+      writeSEB(destination, parse(source).name, current, db);
     } finally {
-      index.db.close();
+      db.close();
     }
-    existing?.close();
-    existing = undefined;
-    const [staged] = exportSEB(database, temporary);
-    Deno.renameSync(staged, destination);
     console.error(`Semantic ebook updated: ${destination}`);
     return destination;
   } finally {
     existing?.close();
-    if (temporary) Deno.removeSync(temporary, { recursive: true });
   }
 }
 
@@ -265,41 +330,7 @@ export function exportSEB(database: string, directory: string): string[] {
       const path = outputs[position];
       Deno.openSync(path, { write: true, createNew: true }).close();
       created.push(path);
-      const db = new DatabaseSync(path);
-      try {
-        db.exec(`
-          PRAGMA foreign_keys = ON;
-          PRAGMA application_id = ${APPLICATION_ID};
-          PRAGMA user_version = ${FORMAT_VERSION};
-          BEGIN IMMEDIATE;
-          CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-          CREATE TABLE content (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            title TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            body TEXT NOT NULL,
-            bytes INTEGER NOT NULL CHECK (bytes >= 0),
-            characters INTEGER NOT NULL CHECK (characters >= 0)
-          );
-        `);
-        createSemanticSchema(db);
-        const metadata = db.prepare("INSERT INTO metadata VALUES (?, ?)");
-        metadata.run("query_instruction", SEMANTIC_INSTRUCTION);
-        metadata.run("offset_unit", "unicode-code-point");
-        db.prepare("INSERT INTO content VALUES (1, ?, ?, ?, ?, ?)").run(
-          names[position],
-          source.sha256,
-          source.body,
-          Buffer.byteLength(source.body, "utf8"),
-          Array.from(source.body).length,
-        );
-        copySemanticCache(index.db, source.id, db, 1);
-        const people = readBookNames(index.db, source.id);
-        if (people) writeBookNames(db, 1, people);
-        db.exec("COMMIT");
-      } finally {
-        db.close();
-      }
+      writeSEB(path, names[position], source, index.db);
     }
     return outputs;
   } catch (error) {

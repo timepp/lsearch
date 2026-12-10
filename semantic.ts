@@ -10,15 +10,36 @@ import {
 } from "./ollama.ts";
 
 const DIMENSIONS = 1024;
-const CHUNK_SIZE = 500;
+export const DEFAULT_CHUNK_SIZE = 500;
 const OVERLAP = 100;
 const BATCH_SIZE = 8;
+const COMPOUND_CANDIDATES = 100;
+const MAX_CHUNK_DISTANCE = 2;
 export const SEMANTIC_INSTRUCTION =
   "Retrieve passages from Chinese novels that match the described events, character relationships, and emotional changes.";
 
 export interface SemanticMatch extends TextRange {
   source: IndexedSource;
   score: number;
+}
+
+export interface SemanticCandidate extends SemanticMatch {
+  chunk: number;
+}
+
+export function parseSemanticQuery(query: string): string[][] {
+  const stages: string[][] = [[]];
+  for (const [index, part] of query.split(/(&&|->)/u).entries()) {
+    if (index % 2) {
+      if (part === "->") stages.push([]);
+    } else {
+      if (!part.trim()) {
+        throw new Error("Semantic query must contain text between operators.");
+      }
+      stages[stages.length - 1].push(part.trim());
+    }
+  }
+  return stages;
 }
 
 export function createSemanticSchema(db: DatabaseSync): void {
@@ -42,16 +63,29 @@ export function createSemanticSchema(db: DatabaseSync): void {
   `);
 }
 
-export function semanticWindows(body: string, window: number): TextRange[] {
+export function validateChunkSize(chunkSize: number): void {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < OVERLAP * 2) {
+    throw new Error(
+      `--chunk-size must be a safe integer of at least ${OVERLAP * 2}.`,
+    );
+  }
+}
+
+export function semanticWindows(
+  body: string,
+  window: number,
+  chunkSize = DEFAULT_CHUNK_SIZE,
+): TextRange[] {
   if (!Number.isSafeInteger(window) || window < 1) {
     throw new Error("--window must be a positive safe integer.");
   }
   const characters = Array.from(body);
+  validateChunkSize(chunkSize);
   const chunks: TextRange[] = [];
   for (let start = 0; start < characters.length;) {
-    let end = Math.min(start + CHUNK_SIZE, characters.length);
+    let end = Math.min(start + chunkSize, characters.length);
     if (end < characters.length) {
-      for (let offset = end; offset > start + CHUNK_SIZE / 2; offset--) {
+      for (let offset = end; offset > start + chunkSize / 2; offset--) {
         if (/[\n\u3002\uff01\uff1f.!?]/u.test(characters[offset - 1])) {
           end = offset;
           break;
@@ -136,9 +170,9 @@ export function compareSemanticMatches(
     b.start - a.start;
 }
 
-function offer(
-  heap: SemanticMatch[],
-  match: SemanticMatch,
+function offer<T extends SemanticMatch>(
+  heap: T[],
+  match: T,
   limit: number,
 ): void {
   if (heap.length < limit) {
@@ -170,38 +204,43 @@ function offer(
 export interface SemanticQuery {
   query: string;
   window: number;
+  chunkSize: number;
   profile: string;
-  vector?: Float32Array;
+  vectors?: Float32Array[];
 }
 
 export async function prepareSemanticQuery(
   query: string,
   window: number,
   cachedOnly: boolean,
+  chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<SemanticQuery> {
-  if (!query.trim()) throw new Error("Semantic query must contain text.");
+  parseSemanticQuery(query);
   if (!Number.isSafeInteger(window) || window < 1) {
     throw new Error("--window must be a positive safe integer.");
   }
   return {
     query,
     window,
-    profile: await semanticProfile(window, cachedOnly),
+    chunkSize,
+    profile: await semanticProfile(window, cachedOnly, chunkSize),
   };
 }
 
 export async function semanticProfile(
   window: number,
   cachedOnly: boolean,
+  chunkSize = DEFAULT_CHUNK_SIZE,
 ): Promise<string> {
   if (!Number.isSafeInteger(window) || window < 1) {
     throw new Error("--window must be a positive safe integer.");
   }
+  validateChunkSize(chunkSize);
   return JSON.stringify({
     model: MODEL,
     digest: await (cachedOnly ? installedModelDigest() : ensureOllama()),
     dimensions: DIMENSIONS,
-    chunkSize: CHUNK_SIZE,
+    chunkSize,
     overlap: OVERLAP,
     window,
     format: 1,
@@ -212,11 +251,13 @@ export async function buildSemanticIndex(
   index: Index,
   {
     window = 1,
+    chunkSize = DEFAULT_CHUNK_SIZE,
     verbose = false,
     cachedOnly = false,
     profile,
   }: {
     window?: number;
+    chunkSize?: number;
     verbose?: boolean;
     cachedOnly?: boolean;
     profile?: string;
@@ -227,12 +268,12 @@ export async function buildSemanticIndex(
   }
   const documents = index.sources.map((source) => ({
     source,
-    windows: semanticWindows(source.body, window),
+    windows: semanticWindows(source.body, window, chunkSize),
   }));
   const { db } = index;
   // Keep the read-only snapshot stable; release writable snapshots for cache writes.
   if (!cachedOnly) db.exec("COMMIT");
-  profile ??= await semanticProfile(window, cachedOnly);
+  profile ??= await semanticProfile(window, cachedOnly, chunkSize);
   function trace(sql: string, parameters: SqlParameter[] = []): string {
     logSql(sql, parameters, verbose);
     return sql;
@@ -272,11 +313,11 @@ export async function buildSemanticIndex(
     }
     if (cachedOnly) {
       throw new Error(
-        `Semantic cache is missing for ${source.path} (window ${window}, current model digest). Build it with the CLI first.`,
+        `Semantic cache is missing for ${source.path} (window ${window}, chunk size ${chunkSize}, current model digest). Build it with the CLI first.`,
       );
     }
     console.error(
-      `Building semantic index (${windows.length} passages, window ${window}): ${source.path}`,
+      `Building semantic index (${windows.length} passages, window ${window}, chunk size ${chunkSize}): ${source.path}`,
     );
     const characters = Array.from(source.body);
     const vectors: Uint8Array[] = [];
@@ -326,39 +367,49 @@ export async function buildSemanticIndex(
   return { documents, profile, checkContent, trace };
 }
 
-export async function semanticSearch(
+interface SemanticSearchOptions {
+  window?: number;
+  chunkSize?: number;
+  topK?: number;
+  verbose?: boolean;
+  cachedOnly?: boolean;
+  preparedQuery?: SemanticQuery;
+}
+
+export async function semanticCandidates(
   index: Index,
   query: string,
   {
     window = 1,
+    chunkSize = DEFAULT_CHUNK_SIZE,
     topK = 5,
     verbose = false,
     cachedOnly = false,
     preparedQuery,
-  }: {
-    window?: number;
-    topK?: number;
-    verbose?: boolean;
-    cachedOnly?: boolean;
-    preparedQuery?: SemanticQuery;
-  } = {},
-): Promise<SemanticMatch[]> {
-  if (!query.trim()) throw new Error("Semantic query must contain text.");
+  }: SemanticSearchOptions = {},
+): Promise<SemanticCandidate[][]> {
+  const stages = parseSemanticQuery(query);
   for (const [name, value] of Object.entries({ window, "top-k": topK })) {
     if (!Number.isSafeInteger(value) || value < 1) {
       throw new Error(`--${name} must be a positive safe integer.`);
     }
   }
-  if (!index.sources.some((source) => source.body.trim())) return [];
+  const clauses = stages.flat();
+  const heaps: SemanticCandidate[][] = clauses.map(() => []);
+  if (!index.sources.some((source) => source.body.trim())) return heaps;
   const prepared = preparedQuery ??
-    await prepareSemanticQuery(query, window, cachedOnly);
-  if (prepared.query !== query || prepared.window !== window) {
+    await prepareSemanticQuery(query, window, cachedOnly, chunkSize);
+  if (
+    prepared.query !== query || prepared.window !== window ||
+    prepared.chunkSize !== chunkSize
+  ) {
     throw new Error("Prepared semantic query does not match the search.");
   }
   const { documents, profile, checkContent, trace } = await buildSemanticIndex(
     index,
     {
       window,
+      chunkSize,
       verbose,
       cachedOnly,
       profile: prepared.profile,
@@ -366,14 +417,25 @@ export async function semanticSearch(
   );
   const { db } = index;
   if (!cachedOnly) db.exec("COMMIT");
-  if (!prepared.vector) {
-    [prepared.vector] = await embed([
-      `Instruct: ${SEMANTIC_INSTRUCTION}\nQuery: ${query}`,
-    ]);
+  if (!prepared.vectors) {
+    const vectors: Float32Array[] = [];
+    for (let offset = 0; offset < clauses.length; offset += BATCH_SIZE) {
+      vectors.push(
+        ...await embed(
+          clauses.slice(offset, offset + BATCH_SIZE).map((clause) =>
+            `Instruct: ${SEMANTIC_INSTRUCTION}\nQuery: ${
+              clauses.length === 1 ? query : clause
+            }`
+          ),
+        ),
+      );
+    }
+    prepared.vectors = vectors;
   }
-  const queryVector = prepared.vector;
   if (!cachedOnly) db.exec("BEGIN");
-  const heap: SemanticMatch[] = [];
+  const limit = clauses.length === 1
+    ? topK
+    : Math.max(COMPOUND_CANDIDATES, topK);
   for (const { source, windows } of documents) {
     checkContent(source);
     const sql = trace(
@@ -390,16 +452,140 @@ export async function semanticSearch(
       ) {
         throw new Error("The semantic index has invalid passage metadata.");
       }
-      offer(heap, {
-        source,
-        start: expected.start,
-        end: expected.end,
-        score: similarity(row.embedding, queryVector),
-      }, topK);
+      for (const [clause, vector] of prepared.vectors.entries()) {
+        offer(heaps[clause], {
+          source,
+          chunk: count - 1,
+          start: expected.start,
+          end: expected.end,
+          score: similarity(row.embedding, vector),
+        }, limit);
+      }
     }
     if (count !== windows.length) {
       throw new Error("The semantic index has missing passages.");
     }
   }
-  return heap.sort((a, b) => compareSemanticMatches(b, a));
+  return heaps;
+}
+
+export function rankSemanticCandidates(
+  candidates: SemanticCandidate[][],
+  stages: string[][],
+  topK: number,
+): SemanticMatch[] {
+  const limit = candidates.length === 1
+    ? topK
+    : Math.max(COMPOUND_CANDIDATES, topK);
+  const ranked = candidates.map((matches) =>
+    matches.sort((a, b) => compareSemanticMatches(b, a)).slice(0, limit)
+  );
+  if (ranked.length === 1) {
+    return ranked[0].map(({ source, start, end, score }) => ({
+      source,
+      start,
+      end,
+      score,
+    }));
+  }
+  type RankedCandidate = { match: SemanticCandidate; rank: number };
+  const books = new Map<
+    number,
+    Map<number, RankedCandidate>[]
+  >();
+  for (const [clause, matches] of ranked.entries()) {
+    for (const [rank, match] of matches.entries()) {
+      let book = books.get(match.source.id);
+      if (!book) {
+        book = ranked.map(() => new Map());
+        books.set(match.source.id, book);
+      }
+      book[clause].set(match.chunk, { match, rank: rank + 1 });
+    }
+  }
+  const combined: SemanticMatch[] = [];
+  for (const book of books.values()) {
+    if (book.some((clause) => !clause.size)) continue;
+    const starts = new Set(book.flatMap((clause) => [...clause.keys()]));
+    const ranges = new Map<string, SemanticMatch>();
+    for (const start of starts) {
+      for (let width = 0; width <= MAX_CHUNK_DISTANCE; width++) {
+        const end = start + width;
+        type Path = { matches: SemanticCandidate[]; rankSum: number };
+        let paths = new Map<number, Path>([[start, {
+          matches: [],
+          rankSum: 0,
+        }]]);
+        let clause = 0;
+        // A stage boundary bounds all clauses in the stage, including unordered ones.
+        for (const stage of stages) {
+          const next = new Map<number, Path>();
+          for (const [lower, path] of paths) {
+            for (let upper = lower; upper <= end; upper++) {
+              const matches = [...path.matches];
+              let rankSum = path.rankSum;
+              for (let index = 0; index < stage.length; index++) {
+                let best: RankedCandidate | undefined;
+                for (let chunk = lower; chunk <= upper; chunk++) {
+                  const candidate = book[clause + index].get(chunk);
+                  if (candidate && (!best || candidate.rank < best.rank)) {
+                    best = candidate;
+                  }
+                }
+                if (!best) break;
+                matches.push(best.match);
+                rankSum += best.rank;
+              }
+              if (
+                matches.length === path.matches.length + stage.length &&
+                rankSum < (next.get(upper)?.rankSum ?? Infinity)
+              ) {
+                next.set(upper, { matches, rankSum });
+              }
+            }
+          }
+          paths = next;
+          clause += stage.length;
+        }
+        for (const path of paths.values()) {
+          const match = {
+            source: path.matches[0].source,
+            start: Math.min(...path.matches.map((match) => match.start)),
+            end: Math.max(...path.matches.map((match) => match.end)),
+            score: ranked.length / path.rankSum / (1 + width * 0.1),
+          };
+          const key = `${match.start}:${match.end}`;
+          if (match.score > (ranges.get(key)?.score ?? -Infinity)) {
+            ranges.set(key, match);
+          }
+        }
+      }
+    }
+    const distinct: SemanticMatch[] = [];
+    for (
+      const match of [...ranges.values()].sort((a, b) =>
+        compareSemanticMatches(b, a)
+      )
+    ) {
+      if (
+        distinct.every((other) =>
+          match.start >= other.end || match.end <= other.start
+        )
+      ) distinct.push(match);
+    }
+    combined.push(...distinct);
+  }
+  return combined.sort((a, b) => compareSemanticMatches(b, a)).slice(0, topK);
+}
+
+export async function semanticSearch(
+  index: Index,
+  query: string,
+  options: SemanticSearchOptions = {},
+): Promise<SemanticMatch[]> {
+  return rankSemanticCandidates(
+    await semanticCandidates(index, query, options),
+    parseSemanticQuery(query),
+    options.topK ?? 5,
+  );
 }

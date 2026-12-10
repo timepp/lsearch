@@ -4,7 +4,13 @@ import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createLibrary, searchLibrary } from "./library.ts";
 import { exportSEB, indexSEB } from "./seb.ts";
-import { buildSemanticIndex, createSemanticSchema } from "./semantic.ts";
+import {
+  buildSemanticIndex,
+  createSemanticSchema,
+  DEFAULT_CHUNK_SIZE,
+  parseSemanticQuery,
+  validateChunkSize,
+} from "./semantic.ts";
 import { logSql } from "./sql.ts";
 
 const APPLICATION_ID = 0x4c535243;
@@ -653,6 +659,7 @@ export async function main(
       help: { type: "boolean", short: "h" },
       semantic: { type: "boolean" },
       window: { type: "string" },
+      "chunk-size": { type: "string" },
       "top-k": { type: "string" },
       db: { type: "string" },
       in: { type: "string" },
@@ -662,11 +669,12 @@ export async function main(
     allowPositionals: true,
   });
   const usage = `Usage: lsearch <command> [options]
-  index <file> [--window N]              Build/update adjacent <name>.seb, including semantic vectors
-  index [<file>] --db <path> [--semantic] [--window N]
+  index <file> [--window N] [--chunk-size C]
+                                       Build/update adjacent <name>.seb, including semantic vectors
+  index [<file>] --db <path> [--semantic [--window N] [--chunk-size C]]
                                        Build/update a shared database
   search "<query>" [--in <book.seb|directory> | --db <path>]
-                   [--semantic [--window N] [--top-k K]] [--json] [-v]
+                   [--semantic [--window N] [--chunk-size C] [--top-k K]] [--json] [-v]
   search "<query>" --db <path> --in <source-file>
   status [--in <book.seb|directory> | --db <path>] [-v]
   export --db <path> --out <directory>
@@ -675,17 +683,29 @@ export async function main(
 Search and status default to .seb files in the current directory.
 Search reads existing content and indexes. Use index to refresh or build them.
 --window defaults to 1; semantic search --top-k defaults to 5.
+--chunk-size defaults to ${DEFAULT_CHUNK_SIZE} Unicode code points; minimum 200, with 100 overlapping.
 index without --db always builds semantic vectors; with --db, add --semantic.
 -v, --verbose prints search/index SQL or per-file status details.
-Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 characters.`;
+Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 characters.
+Semantic && = nearby clauses; -> = ordered stages (same passage allowed).
+&& binds within a stage; all matches must have passage index distance < 3 in one book.`;
   if (values.help || args.length === 0) {
     console.log(usage);
     return;
   }
   const [command, ...inputs] = positionals;
   const allowed: Record<string, readonly string[]> = {
-    index: ["db", "semantic", "window", "verbose"],
-    search: ["db", "in", "semantic", "window", "top-k", "json", "verbose"],
+    index: ["db", "semantic", "window", "chunk-size", "verbose"],
+    search: [
+      "db",
+      "in",
+      "semantic",
+      "window",
+      "chunk-size",
+      "top-k",
+      "json",
+      "verbose",
+    ],
     status: ["db", "in", "verbose"],
     export: ["db", "out"],
     gui: [],
@@ -705,6 +725,8 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
     ? undefined
     : resolve(directory, values.db);
   const window = Number(values.window ?? 1);
+  const chunkSize = Number(values["chunk-size"] ?? DEFAULT_CHUNK_SIZE);
+  validateChunkSize(chunkSize);
   const topK = Number(values["top-k"] ?? 5);
   if (
     !Number.isSafeInteger(window) || window < 1 ||
@@ -716,16 +738,19 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
     if (inputs.length > 1 || (!database && inputs.length !== 1)) {
       throw new Error(usage);
     }
-    if (database && !values.semantic && values.window !== undefined) {
+    if (
+      database && !values.semantic &&
+      (values.window !== undefined || values["chunk-size"] !== undefined)
+    ) {
       throw new Error(
-        "--window requires --semantic when indexing a shared database.",
+        "--window and --chunk-size require --semantic when indexing a shared database.",
       );
     }
     const filename = inputs[0] === undefined
       ? undefined
       : resolve(directory, inputs[0]);
     if (!database) {
-      console.log(await indexSEB(filename!, window, values.verbose));
+      console.log(await indexSEB(filename!, window, values.verbose, chunkSize));
     } else {
       if (filename && Deno.realPathSync(filename) === database) {
         throw new Error("Source file and database must be different paths.");
@@ -733,7 +758,11 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
       const index = await openIndex(filename, database);
       try {
         if (values.semantic) {
-          await buildSemanticIndex(index, { window, verbose: values.verbose });
+          await buildSemanticIndex(index, {
+            window,
+            chunkSize,
+            verbose: values.verbose,
+          });
         }
         for (const source of index.sources) {
           console.error(
@@ -831,9 +860,10 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
   if (inputs.length !== 1 || !inputs[0].trim()) throw new Error(usage);
   if (
     !values.semantic &&
-    (values.window !== undefined || values["top-k"] !== undefined)
+    (values.window !== undefined || values["chunk-size"] !== undefined ||
+      values["top-k"] !== undefined)
   ) {
-    throw new Error("--window and --top-k require --semantic.");
+    throw new Error("--window, --chunk-size and --top-k require --semantic.");
   }
   const library = createLibrary(
     database ?? resolve(directory, values.in ?? "."),
@@ -855,11 +885,16 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
     query: inputs[0],
     mode: values.semantic ? "semantic" : "keyword",
     window,
+    chunkSize,
     topK,
     contentId,
     verbose: values.verbose,
   });
   const color = Deno.stdout.isTerminal() && !Deno.noColor;
+  const scoreLabel = values.semantic &&
+      parseSemanticQuery(inputs[0]).flat().length > 1
+    ? "rank"
+    : "similarity";
   const text = new Map<number, { characters: string[]; starts: number[] }>();
   const results = matches.map((match) => {
     const { source } = match;
@@ -906,7 +941,7 @@ Keyword whitespace = AND; | within a group = OR; unordered pairwise gaps <= 50 c
         `${result.path}:${result.line}:${result.column}${
           result.score === undefined
             ? ""
-            : ` (similarity=${result.score.toFixed(4)})`
+            : ` (${scoreLabel}=${result.score.toFixed(4)})`
         }`,
       );
       console.log(result.display);

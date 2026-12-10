@@ -417,6 +417,26 @@ Deno.test("SEB multi-book semantic search embeds the query once and preserves gl
         match.score,
       ]),
     );
+    const compound = { ...options, query: "交战 && 强招 -> 落败" };
+    const expectedCompound = await shared.search(compound);
+    mock.state.inputs.length = 0;
+    const actualCompound = await api.search(compound);
+    assert.equal(mock.state.inputs.length, 1);
+    assert.equal(mock.state.inputs[0].length, 3);
+    assert.deepEqual(
+      actualCompound.results.map(({ start, end, score, ranges }) => ({
+        start,
+        end,
+        score,
+        ranges,
+      })),
+      expectedCompound.results.map(({ start, end, score, ranges }) => ({
+        start,
+        end,
+        score,
+        ranges,
+      })),
+    );
     await assert.rejects(
       () => api.search({ ...options, window: 2 }),
       /cache is missing/u,

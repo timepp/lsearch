@@ -1291,7 +1291,7 @@ function renderResults(): void {
       : "";
     const score = match.score === undefined
       ? ""
-      : ` · 相似度 ${match.score.toFixed(4)}`;
+      : ` · 得分 ${match.score.toFixed(4)}`;
     const button = item(
       match.title,
       `${progressLabel}${match.line}:${match.column}${score}`,
@@ -1812,10 +1812,10 @@ mode.onchange = () => {
   element("top-k", HTMLInputElement).disabled = !semantic;
   const hint = element("search-hint", HTMLParagraphElement);
   hint.textContent = semantic
-    ? "已有向量 · 本机 Ollama 查询"
+    ? "&& 临近 · -> 顺序 · 本机 Ollama"
     : "空格 AND · | OR · 邻近匹配";
   hint.title = semantic
-    ? "使用当前模型与所选窗口的已有向量；缺失缓存时请先通过 CLI 建立索引。"
+    ? "&& 连接同一阶段的无序条件，-> 连接有序阶段（允许同一分片）；同书全部命中的分片序号差小于 3。使用当前模型与所选窗口的已有向量；缺失缓存时请先通过 CLI 建立索引。"
     : "空格表示 AND，组内 | 表示 OR；沿用 CLI 的邻近匹配规则。";
 };
 element("search-form", HTMLFormElement).onsubmit = (event) => {
