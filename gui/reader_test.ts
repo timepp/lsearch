@@ -20,6 +20,7 @@ import {
   ReadingPacer,
   ReadingScrollMotion,
   readingShortcut,
+  searchDistribution,
   searchResultTarget,
   searchStart,
   sliceExcerpt,
@@ -30,6 +31,25 @@ import {
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("search distributions preserve density, interval ends and whole-file coordinates", () => {
+  const bins = searchDistribution([
+    { start: 0, end: 1 },
+    { start: 0, end: 1 },
+    { start: 256, end: 258 },
+    { start: 510, end: 512 },
+  ], 512);
+  assert.equal(bins.length, 512);
+  assert.equal(bins[0], 2);
+  assert.equal(bins[1], 0);
+  assert.deepEqual(bins.slice(255, 259), [0, 1, 1, 0]);
+  assert.deepEqual(bins.slice(-3), [0, 1, 1]);
+  assert.equal(
+    searchDistribution([{ start: 0, end: 1 }], 1).every((count) => count === 1),
+    true,
+  );
+  assert.equal(searchDistribution([], 0).some(Boolean), false);
+});
 
 Deno.test("reader shortcuts preserve editing, IME input and unrelated modifier combinations", () => {
   const plain = {
@@ -484,27 +504,6 @@ Deno.test("reading background validates image layout and restores missing layout
   }
 });
 
-Deno.test("reading background restores saved two-color settings as a single tint", () => {
-  const settings = validateBackgroundSettings({
-    blur: 4,
-    softness: 75,
-    gradient: {
-      enabled: true,
-      start: "#aabbcc",
-      end: "#ddeeff",
-      angle: 135,
-      opacity: 60,
-    },
-  });
-  assert.deepEqual(settings.gradient, {
-    enabled: true,
-    color: "#aabbcc",
-    direction: "to bottom right",
-    opacity: 60,
-    range: 100,
-  });
-});
-
 Deno.test("reading background fades one tint to transparency in all ten directions", () => {
   const gradient = {
     ...DEFAULT_BACKGROUND_SETTINGS.gradient,
@@ -607,6 +606,45 @@ Deno.test("person editor parses space-separated names, preserves order and remov
   }
 });
 
+Deno.test("person aliases share a color while matching longest names and literal Unicode text", () => {
+  const groups = parsePersonNames(
+    '张三/三哥/张公子 李四 "Mark Twain/马克·吐温"',
+  );
+  assert.deepEqual(groups, [
+    "张三/三哥/张公子",
+    "李四",
+    "Mark Twain/马克·吐温",
+  ]);
+  assert.deepEqual(parsePersonNames(formatPersonNames(groups)), groups);
+  const text = "😀三哥与张公子见到张三，李四在读Mark Twain，作者是马克·吐温。";
+  const characters = Array.from(text);
+  assert.deepEqual(
+    personNameRanges(text, groups).map(({ start, end, hue }) => ({
+      text: characters.slice(start, end).join(""),
+      hue,
+    })),
+    [
+      { text: "三哥", hue: 0 },
+      { text: "张公子", hue: 0 },
+      { text: "张三", hue: 0 },
+      { text: "李四", hue: 120 },
+      { text: "Mark Twain", hue: 240 },
+      { text: "马克·吐温", hue: 240 },
+    ],
+  );
+  for (
+    const input of [
+      "张三//三哥",
+      "/张三",
+      "张三/",
+      "张三/三哥 李四/三哥",
+      "张三/张三",
+    ]
+  ) {
+    assert.throws(() => parsePersonNames(input), /人名/u);
+  }
+});
+
 Deno.test("person storage rejects invalid names and duplicate palette entries", () => {
   assert.deepEqual(validatePersonNames(["张三", "小😀"]), ["张三", "小😀"]);
   for (
@@ -678,7 +716,7 @@ Deno.test("person names match literal text with stable colors and Unicode source
   );
   assert.deepEqual(personNameRanges(text, []), []);
   assert.deepEqual(personNameRanges(text, ["不存在"]), []);
-  assert.throws(() => personNameRanges(text, [""]), /contain text/u);
+  assert.throws(() => personNameRanges(text, [""]), /人名列表/u);
 });
 
 Deno.test("compact text removes whitespace and maps paragraph markers to original Unicode offsets", () => {

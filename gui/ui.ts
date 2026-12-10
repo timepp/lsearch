@@ -1,11 +1,13 @@
 import { createClient } from "@timepp/dui/client";
 import { ViewportReader } from "./viewport.ts";
-import { ReadingBackground } from "./background.ts";
+import { ReadingBackground, validateBackgroundImage } from "./background.ts";
 import type {
   BackendAPI,
   Book,
   BookExcerpt,
   Library,
+  ReadingPosition,
+  SearchDistribution,
   SearchOptions,
   SearchResult,
 } from "./api.ts";
@@ -14,7 +16,6 @@ import {
   BACKGROUND_GRADIENT_DIRECTIONS,
   BACKGROUND_POSITIONS,
   BACKGROUND_SIZES,
-  type Bookmark,
   type Chapter,
   chapterFocusIndex,
   chapterIndexAtOffset,
@@ -34,8 +35,6 @@ import {
   searchStart,
   sliceExcerpt,
   validateAutoReadingSettings,
-  validateBookmarks,
-  validatePersonNames,
 } from "./reader.ts";
 
 const api = createClient<BackendAPI>();
@@ -103,6 +102,7 @@ document.body.innerHTML = `
     <div class="reader-toolbar" role="group" aria-label="阅读工具栏">
       <button id="chapter-picker-button" type="button" title="选择章节（Alt+C）" aria-haspopup="dialog" aria-controls="chapter-picker" disabled>章节</button>
       <button id="auto-reading-toggle" type="button" title="Space" aria-pressed="false" disabled>开始自动阅读</button>
+      <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
       <button id="reader-settings-button" type="button" aria-haspopup="dialog" aria-controls="reader-settings-dialog">阅读设置</button>
       <button id="shortcuts-button" type="button" title="?" aria-haspopup="dialog" aria-controls="shortcuts-dialog">快捷键</button>
     </div>
@@ -118,13 +118,15 @@ document.body.innerHTML = `
       <button id="previous" disabled>← 上一页</button>
       <div class="progress-control">
         <label for="progress">进度</label>
-        <input id="progress" type="range" min="0" max="100" step="0.1" value="0" disabled>
+        <div id="progress-track" class="progress-track">
+          <canvas id="search-minimap" class="search-minimap" aria-hidden="true"></canvas>
+          <input id="progress" type="range" min="0" max="100" step="0.1" value="0" disabled>
+        </div>
         <form id="progress-form" class="progress-entry">
           <input id="progress-value" type="text" inputmode="decimal" pattern="(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)" value="0.0" required aria-label="阅读百分比" title="输入 0–100 的百分比后按回车跳转（Ctrl+G）" disabled><span>%</span>
         </form>
       </div>
       <button id="next" disabled>下一页 →</button>
-      <p id="page-info" class="hint">按需显示当前文字 · 按全文字符比例跳转</p>
     </footer>
   </main>
   <dialog id="reader-settings-dialog" class="reader-dialog" aria-labelledby="reader-settings-title">
@@ -147,10 +149,7 @@ document.body.innerHTML = `
         <label>字号 <input id="reader-font-size" type="number" min="12" max="40" step="1" value="19" required aria-label="正文字号">px</label>
         <label><input id="reader-compact" type="checkbox">紧凑模式</label>
         <button type="submit">应用排版</button>
-        <div class="reader-setting-actions">
-          <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
-          <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
-        </div>
+        <button id="background-button" type="button" aria-haspopup="dialog" aria-controls="background-dialog">阅读背景</button>
       </form>
       <form id="auto-reading-settings" class="dialog-form reader-settings auto-reading-settings" aria-label="自动阅读设置">
         <label>自动阅读
@@ -206,9 +205,9 @@ document.body.innerHTML = `
         <h2 id="person-editor-title">编辑人名</h2>
         <button id="person-names-cancel" type="button">取消</button>
       </header>
-      <label for="person-names">人名（空格分隔）</label>
+      <label for="person-names">人物（空格分隔，同一人物的别名用 / 分隔）</label>
       <textarea id="person-names" rows="6" autocomplete="off" spellcheck="false" aria-describedby="person-names-hint" autofocus></textarea>
-      <p id="person-names-hint" class="hint">按列表顺序分配颜色；含空格的人名用双引号包裹。清空可取消全部标记。</p>
+      <p id="person-names-hint" class="hint">例如：张三/三哥/张公子 李四。别名共用颜色；含空格的整组用双引号包裹。资料保存在书籍中，清空可取消全部标记。</p>
       <div id="person-names-error" class="notice" role="status" aria-live="polite"></div>
       <button class="primary" type="submit">保存</button>
     </form>
@@ -234,6 +233,13 @@ document.body.innerHTML = `
       </header>
       <label for="background-file">选择本地图片</label>
       <input id="background-file" type="file" accept="image/*">
+      <label for="background-saved">已保存的背景</label>
+      <div class="saved-background-controls">
+        <button id="background-previous" type="button" aria-label="上一张背景">←</button>
+        <select id="background-saved" aria-label="已保存的背景"><option value="">无图片</option></select>
+        <button id="background-next" type="button" aria-label="下一张背景">→</button>
+      </div>
+      <img id="background-preview" class="background-preview" alt="当前背景预览" hidden>
       <label class="background-option">对齐点
         <select id="background-position">
           ${
@@ -290,7 +296,7 @@ document.body.innerHTML = `
         <input id="background-gradient-range" type="range" min="10" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.gradient.range}">
         <output id="background-gradient-range-value" for="background-gradient-range">${DEFAULT_BACKGROUND_SETTINGS.gradient.range}%</output>
       </label>
-      <p class="hint">图片和设置保存在本机浏览器，重新打开后自动恢复。原始尺寸保持图片大小；完整显示等比缩放到整张图可见；铺满区域等比缩放到覆盖阅读区，超出部分裁剪。平铺从对齐点重复图片。柔化降低图片对比度；色调沿所选方向从颜色渐隐到透明，与纯色背景或图片混合。强度控制混合比例；渐变范围越小，着色越集中，过渡越快。</p>
+      <p class="hint">图片复制到程序的 data/backgrounds，设置保存在 data/settings.json，重新打开后自动恢复。可从已保存的背景中切换，清除图片保留背景库。原始尺寸保持图片大小；完整显示等比缩放到整张图可见；铺满区域等比缩放到覆盖阅读区，超出部分裁剪。平铺从对齐点重复图片。柔化降低图片对比度；渐变范围越小，着色越集中。</p>
       <div id="background-error" class="notice" role="status" aria-live="polite"></div>
       <button id="background-clear" type="button">清除图片</button>
     </form>
@@ -336,7 +342,6 @@ const editPersonNames = element("edit-person-names", HTMLButtonElement);
 const bookmarkEditor = element("bookmark-editor", HTMLDialogElement);
 const bookmarkNote = element("bookmark-note", HTMLTextAreaElement);
 const bookmarkError = element("bookmark-error", HTMLDivElement);
-const bookmarksKey = "lsearch.bookmarks";
 let editingQuote: string | undefined;
 const backgroundDialog = element("background-dialog", HTMLDialogElement);
 const backgroundFile = element("background-file", HTMLInputElement);
@@ -367,15 +372,29 @@ const backgroundGradientRange = element(
 );
 const backgroundError = element("background-error", HTMLDivElement);
 const backgroundClear = element("background-clear", HTMLButtonElement);
+const backgroundSaved = element("background-saved", HTMLSelectElement);
+const backgroundPrevious = element("background-previous", HTMLButtonElement);
+const backgroundNext = element("background-next", HTMLButtonElement);
+const backgroundPreview = element("background-preview", HTMLImageElement);
+let savedBackgrounds: { id: string; name: string }[] = [];
+let currentBackground: string | null = null;
+const personNamesCache = new Map<number, { sha256: string; names: string[] }>();
+let readerStateWrite: Promise<unknown> = Promise.resolve();
+function saveReaderState<T>(action: () => Promise<T>): Promise<T> {
+  const pending = readerStateWrite.then(action, action);
+  readerStateWrite = pending;
+  return pending;
+}
 const background = new ReadingBackground(
   element("reading-background", HTMLDivElement),
   element("reading-background-image", HTMLDivElement),
 );
 let editingBook: Book | undefined;
-const searchHistoryKey = "lsearch.search.history";
 const previous = element("previous", HTMLButtonElement);
 const next = element("next", HTMLButtonElement);
 const progress = element("progress", HTMLInputElement);
+const progressTrack = element("progress-track", HTMLDivElement);
+const searchMinimap = element("search-minimap", HTMLCanvasElement);
 const progressValue = element("progress-value", HTMLInputElement);
 const progressForm = element("progress-form", HTMLFormElement);
 const resultPrevious = element("result-previous", HTMLButtonElement);
@@ -388,7 +407,6 @@ const autoReadingForm = element("auto-reading-settings", HTMLFormElement);
 const autoReadingMode = element("auto-reading-mode", HTMLSelectElement);
 const autoReadingSpeed = element("auto-reading-speed", HTMLInputElement);
 const autoReadingToggle = element("auto-reading-toggle", HTMLButtonElement);
-const autoReadingKey = "lsearch.reader.auto";
 let autoReadingSettings: AutoReadingSettings = { ...DEFAULT_AUTO_READING };
 let autoReadingRunning = false;
 let autoReadingFrame: number | undefined;
@@ -409,6 +427,11 @@ let resultNavigationRunning = false;
 let navigationRequest = 0;
 let progressTimer: ReturnType<typeof setTimeout>;
 let searchResults: SearchResult[] = [];
+let searchDistributions: SearchDistribution[] = [];
+const readingPositions = new Map<string, number>();
+let lastPositionBook: string | null = null;
+let pendingReadingPosition: ReadingPosition | undefined;
+let positionTimer: ReturnType<typeof setTimeout> | undefined;
 let cachedBook:
   | { id: number; sha256: string; prepared: PreparedBook }
   | undefined;
@@ -432,46 +455,84 @@ async function run(
   }
 }
 
-function readSearchHistory(): string[] {
-  const stored = localStorage.getItem(searchHistoryKey);
-  if (stored === null) return [];
-  const history: unknown = JSON.parse(stored);
-  if (
-    !Array.isArray(history) ||
-    !history.every((entry): entry is string =>
-      typeof entry === "string" && entry.trim().length > 0
-    )
-  ) {
-    throw new Error("保存的搜索历史无效，请检查 localStorage 中的搜索历史。");
-  }
-  return history;
-}
-
-function personNamesKey(book: Book): string {
-  return `lsearch.reader.names.${book.sha256}`;
-}
-
-function readPersonNames(book: Book): string[] {
-  const stored = localStorage.getItem(personNamesKey(book));
-  if (stored === null) return [];
-  return validatePersonNames(JSON.parse(stored));
-}
-
-function readBookmarks(): Bookmark[] {
-  const stored = localStorage.getItem(bookmarksKey);
-  return stored === null ? [] : validateBookmarks(JSON.parse(stored));
-}
-
-function saveBookmarks(bookmarks: Bookmark[]): void {
-  localStorage.setItem(
-    bookmarksKey,
-    JSON.stringify(validateBookmarks(bookmarks)),
+function flushReadingPosition(): void {
+  clearTimeout(positionTimer);
+  positionTimer = undefined;
+  const position = pendingReadingPosition;
+  pendingReadingPosition = undefined;
+  if (!position) return;
+  void saveReaderState(() => api.setReadingPosition(position)).catch(
+    (error) => {
+      if (
+        !pendingReadingPosition && lastPositionBook === position.sha256 &&
+        readingPositions.get(position.sha256) === position.offset
+      ) pendingReadingPosition = position;
+      return run(() => {
+        throw error;
+      });
+    },
   );
-  renderBookmarks();
 }
 
-function editBookmark(quote: string): void {
-  const existing = readBookmarks().find((bookmark) => bookmark.quote === quote);
+function rememberReadingPosition(): void {
+  if (!readingBook || !currentPage) return;
+  const sha256 = readingBook.sha256;
+  const offset = currentPage.start;
+  if (readingPositions.get(sha256) === offset && lastPositionBook === sha256) {
+    return;
+  }
+  if (pendingReadingPosition?.sha256 !== sha256) flushReadingPosition();
+  readingPositions.set(sha256, offset);
+  lastPositionBook = sha256;
+  pendingReadingPosition = { sha256, offset };
+  if (!autoReadingRunning) flushReadingPosition();
+  else positionTimer ??= setTimeout(flushReadingPosition, 1000);
+}
+
+function renderSearchMinimap(): void {
+  const distribution = searchDistributions.find((entry) =>
+    entry.contentId === readingBook?.id && entry.sha256 === readingBook.sha256
+  );
+  const width = searchMinimap.clientWidth;
+  const height = searchMinimap.clientHeight;
+  searchMinimap.width = Math.round(width * devicePixelRatio);
+  searchMinimap.height = Math.round(height * devicePixelRatio);
+  progressTrack.title = distribution
+    ? `本书 ${distribution.total} 处匹配 · 颜色越深，匹配越密集 · 拖动定位`
+    : "按全文字符比例跳转";
+  const context = searchMinimap.getContext("2d");
+  if (!context) throw new Error("无法绘制搜索结果分布。");
+  if (!distribution || !width || !height) return;
+  context.scale(devicePixelRatio, devicePixelRatio);
+  const maximum = Math.max(...distribution.bins);
+  for (const [index, count] of distribution.bins.entries()) {
+    if (!count) continue;
+    const density = Math.log1p(count) / Math.log1p(maximum);
+    context.fillStyle = `rgba(187, 112, 22, ${0.35 + density * 0.6})`;
+    context.fillRect(
+      index / distribution.bins.length * width,
+      0,
+      Math.max(1, width / distribution.bins.length),
+      height,
+    );
+  }
+}
+
+async function readPersonNames(book: Book, refresh = false): Promise<string[]> {
+  const cached = personNamesCache.get(book.id);
+  if (!refresh && cached?.sha256 === book.sha256) return cached.names;
+  const stored = await api.getPersonNames(book.id);
+  if (stored.sha256 !== book.sha256) {
+    throw new Error("书籍内容已更新，请刷新书库。");
+  }
+  personNamesCache.set(book.id, stored);
+  return stored.names;
+}
+
+async function editBookmark(quote: string): Promise<void> {
+  const existing = (await api.getBookmarks()).find((bookmark) =>
+    bookmark.quote === quote
+  );
   editingQuote = quote;
   element("bookmark-quote", HTMLElement).textContent = quote;
   bookmarkNote.value = existing?.note ?? "";
@@ -483,8 +544,8 @@ function editBookmark(quote: string): void {
   bookmarkNote.focus();
 }
 
-function renderBookmarks(): void {
-  const bookmarks = readBookmarks();
+async function renderBookmarks(): Promise<void> {
+  const bookmarks = await api.getBookmarks();
   const container = element("bookmarks", HTMLDivElement);
   element("bookmark-count", HTMLParagraphElement).textContent =
     `${bookmarks.length} 个书签 · 点击摘录在当前书库查找原文`;
@@ -511,11 +572,10 @@ function renderBookmarks(): void {
     const remove = document.createElement("button");
     remove.textContent = "删除";
     remove.onclick = () =>
-      void run(() =>
-        saveBookmarks(
-          readBookmarks().filter((entry) => entry.quote !== bookmark.quote),
-        )
-      );
+      void run(async () => {
+        await api.deleteBookmark(bookmark.quote);
+        await renderBookmarks();
+      });
     actions.append(edit, remove);
     card.append(open, actions);
     container.append(card);
@@ -531,9 +591,9 @@ function hideSelectionToolbar(): void {
 }
 
 async function namesForExcerpt(book: Book, excerpt: BookExcerpt) {
-  const names = readPersonNames(book);
+  const names = await readPersonNames(book);
   if (!names.length) return [];
-  const padding = names.reduce(
+  const padding = names.flatMap((group) => group.split("/")).reduce(
     (length, name) => Math.max(length, Array.from(name).length),
     1,
   ) - 1;
@@ -799,7 +859,7 @@ function renderBooks(): void {
     );
     button.title = [book.path, ...book.aliases].join("\n");
     button.classList.toggle("selected", readingBook?.id === book.id);
-    button.addEventListener("click", () => void run(() => openBook(book, 0)));
+    button.addEventListener("click", () => void run(() => openBook(book)));
     books.append(button);
   }
   if (!visible.length) {
@@ -826,10 +886,10 @@ function renderPageControls(): void {
     progressValue.value = progress.value;
   }
   progress.setAttribute("aria-valuetext", `${progress.value}%`);
+  progressTrack.style.setProperty("--reader-progress", `${progress.value}%`);
   previous.disabled = page.start === 0;
   next.disabled = page.end === readingBook.characters;
-  element("page-info", HTMLParagraphElement).textContent =
-    `共 ${readingBook.characters.toLocaleString()} 字 · 按需阅读`;
+  rememberReadingPosition();
 }
 
 async function navigate(
@@ -921,6 +981,7 @@ async function navigate(
   if (changedBook) {
     renderBooks();
     renderChapters();
+    renderSearchMinimap();
   }
   syncCurrentChapter();
   return true;
@@ -928,7 +989,7 @@ async function navigate(
 
 async function openBook(
   book: Book,
-  offset: number,
+  offset = readingPositions.get(book.sha256) ?? 0,
   match?: SearchResult,
 ): Promise<void> {
   pauseAutoReading();
@@ -988,6 +1049,7 @@ function pauseAutoReading(): void {
   autoReadingPacer.reset();
   autoReadingToggle.textContent = "开始自动阅读";
   autoReadingToggle.setAttribute("aria-pressed", "false");
+  flushReadingPosition();
 }
 
 function scheduleAutoReading(generation: number): void {
@@ -1103,7 +1165,7 @@ async function applyAutoReadingSettings(): Promise<void> {
     mode: autoReadingMode.value,
     speed: autoReadingSpeed.valueAsNumber,
   });
-  localStorage.setItem(autoReadingKey, JSON.stringify(settings));
+  await saveReaderState(() => api.setAutoReading(settings));
   const modeChanged = autoReadingSettings.mode !== settings.mode;
   autoReadingSettings = settings;
   if (modeChanged) await resizePages();
@@ -1141,6 +1203,7 @@ document.addEventListener("wheel", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) pauseAutoReading();
 });
+globalThis.addEventListener("pagehide", flushReadingPosition);
 
 async function openSearchResult(match: SearchResult): Promise<void> {
   const book = library?.books.find((book) => book.id === match.contentId);
@@ -1242,16 +1305,11 @@ async function search(options: SearchOptions): Promise<void> {
     tab("results");
   }
   searchButton.textContent = "搜索中…";
+  searchDistributions = [];
+  renderSearchMinimap();
   try {
     if (!options.query.trim()) throw new Error("请输入搜索内容。");
-    const history = readSearchHistory();
-    localStorage.setItem(
-      searchHistoryKey,
-      JSON.stringify([
-        options.query,
-        ...history.filter((entry) => entry !== options.query),
-      ]),
-    );
+    await api.addSearchHistory(options.query);
     const response = await api.search(options, (message) => {
       const accepted = globalThis.confirm(`语义搜索环境准备\n\n${message}`);
       if (accepted) {
@@ -1272,6 +1330,8 @@ async function search(options: SearchOptions): Promise<void> {
     };
     selectedResultIndex = -1;
     searchResults = response.results;
+    searchDistributions = response.distributions;
+    renderSearchMinimap();
     renderResults();
     const first = response.total ? response.offset + 1 : 0;
     const count = element("result-count", HTMLParagraphElement);
@@ -1299,6 +1359,8 @@ async function search(options: SearchOptions): Promise<void> {
     if (openSingleQuote) await openSearchResult(response.results[0]);
   } catch (error) {
     searchResults = [];
+    searchDistributions = [];
+    renderSearchMinimap();
     lastSearch = undefined;
     resultsPrev.disabled = true;
     resultsNext.disabled = true;
@@ -1316,6 +1378,7 @@ async function search(options: SearchOptions): Promise<void> {
 
 async function loadLibrary(): Promise<void> {
   pauseAutoReading();
+  personNamesCache.clear();
   library = await api.getLibrary();
   if (
     cachedBook &&
@@ -1337,6 +1400,8 @@ async function loadLibrary(): Promise<void> {
   lastSearch = undefined;
   selectedResultIndex = -1;
   searchResults = [];
+  searchDistributions = [];
+  renderSearchMinimap();
   results.replaceChildren();
   resultsPrev.disabled = true;
   resultsNext.disabled = true;
@@ -1371,20 +1436,20 @@ async function loadLibrary(): Promise<void> {
     progress.value = "0";
     progressValue.value = "0.0";
     progress.setAttribute("aria-valuetext", "0.0%");
-    element("page-info", HTMLParagraphElement).textContent = "请选择书籍";
+    progressTrack.style.setProperty("--reader-progress", "0%");
   }
   renderBooks();
   notice.textContent =
-    "本地只读书库 · 语义搜索使用已有向量，查询向量由本机 Ollama 生成。";
+    "本地书库 · 人物资料随书保存，阅读设置保存在程序 data 目录。";
 }
 
 element("books-tab", HTMLButtonElement).onclick = () => tab("books");
 element("chapters-tab", HTMLButtonElement).onclick = () => tab("chapters");
 element("results-tab", HTMLButtonElement).onclick = () => tab("results");
 element("bookmarks-tab", HTMLButtonElement).onclick = () =>
-  void run(() => {
+  void run(async () => {
     tab("bookmarks");
-    renderBookmarks();
+    await renderBookmarks();
   });
 bookFilter.oninput = renderBooks;
 element("refresh", HTMLButtonElement).onclick = () => void run(loadLibrary);
@@ -1432,12 +1497,17 @@ element("mark-person", HTMLButtonElement).onclick = () =>
     if (!selected || selected.book.sha256 !== readingBook?.sha256) {
       throw new Error("请先在当前书籍正文中选择人名。");
     }
-    const names = readPersonNames(selected.book);
-    if (!names.includes(selected.text)) {
-      localStorage.setItem(
-        personNamesKey(selected.book),
-        JSON.stringify(validatePersonNames([...names, selected.text])),
+    const names = await readPersonNames(selected.book, true);
+    if (!names.some((group) => group.split("/").includes(selected.text))) {
+      const saved = await api.setPersonNames(
+        selected.book.id,
+        selected.book.sha256,
+        [...names, selected.text],
       );
+      personNamesCache.set(selected.book.id, {
+        sha256: selected.book.sha256,
+        names: saved,
+      });
     }
     hideSelectionToolbar();
     document.getSelection()?.removeAllRanges();
@@ -1446,22 +1516,20 @@ element("mark-person", HTMLButtonElement).onclick = () =>
 globalThis.addEventListener("resize", hideSelectionToolbar);
 document.addEventListener("scroll", hideSelectionToolbar, true);
 element("add-bookmark", HTMLButtonElement).onclick = () =>
-  void run(() => {
+  void run(async () => {
     if (!selectedText) throw new Error("请先在正文中选择书签摘录。");
-    editBookmark(selectedText.text);
+    await editBookmark(selectedText.text);
   });
 element("bookmark-cancel", HTMLButtonElement).onclick = () =>
   bookmarkEditor.close();
 bookmarkEditor.onclose = () => editingQuote = undefined;
 element("bookmark-form", HTMLFormElement).onsubmit = (event) => {
   event.preventDefault();
-  void run(() => {
+  void run(async () => {
     if (!editingQuote) throw new Error("请重新选择书签摘录。");
     const note = bookmarkNote.value.trim();
-    saveBookmarks([
-      { quote: editingQuote, ...(note ? { note } : {}) },
-      ...readBookmarks().filter((bookmark) => bookmark.quote !== editingQuote),
-    ]);
+    await api.putBookmark({ quote: editingQuote, ...(note ? { note } : {}) });
+    await renderBookmarks();
     bookmarkEditor.close();
     document.getSelection()?.removeAllRanges();
     tab("bookmarks");
@@ -1469,9 +1537,14 @@ element("bookmark-form", HTMLFormElement).onsubmit = (event) => {
   }, bookmarkError);
 };
 editPersonNames.onclick = () =>
-  void run(() => {
+  void run(async () => {
+    pauseAutoReading();
     if (!readingBook) throw new Error("请先打开一本书。");
-    const names = readPersonNames(readingBook);
+    const book = readingBook;
+    const names = await readPersonNames(book, true);
+    if (readingBook?.id !== book.id) {
+      throw new Error("书籍已切换，请重新编辑人名。");
+    }
     editingBook = readingBook;
     personNamesInput.value = formatPersonNames(names);
     personNamesError.textContent = "";
@@ -1491,7 +1564,15 @@ element("person-names-form", HTMLFormElement).onsubmit = (event) => {
       throw new Error("书籍已变化，请重新打开人名编辑窗口。");
     }
     const names = parsePersonNames(personNamesInput.value);
-    localStorage.setItem(personNamesKey(editingBook), JSON.stringify(names));
+    const saved = await api.setPersonNames(
+      editingBook.id,
+      editingBook.sha256,
+      names,
+    );
+    personNamesCache.set(editingBook.id, {
+      sha256: editingBook.sha256,
+      names: saved,
+    });
     await resizePages();
     personEditor.close();
   }, personNamesError);
@@ -1527,11 +1608,42 @@ function syncBackgroundControls(): void {
     input.disabled = !gradient.enabled;
   }
 }
-element("background-button", HTMLButtonElement).onclick = () => {
-  hideSelectionToolbar();
-  syncBackgroundControls();
-  backgroundDialog.showModal();
-};
+function syncSavedBackgrounds(): void {
+  backgroundSaved.replaceChildren(new Option("无图片", ""));
+  for (const image of savedBackgrounds) {
+    backgroundSaved.add(new Option(image.name, image.id));
+  }
+  backgroundSaved.value = currentBackground ?? "";
+  const index = savedBackgrounds.findIndex((image) =>
+    image.id === currentBackground
+  );
+  backgroundPrevious.disabled = index <= 0;
+  backgroundNext.disabled = index >= savedBackgrounds.length - 1;
+}
+
+async function showBackground(
+  image: { id: string; dataURL: string } | null,
+): Promise<void> {
+  if (image) {
+    await background.show(image.dataURL);
+    backgroundPreview.src = image.dataURL;
+  } else {
+    background.clear();
+    backgroundPreview.removeAttribute("src");
+  }
+  backgroundPreview.hidden = image === null;
+  currentBackground = image?.id ?? null;
+  syncSavedBackgrounds();
+}
+
+element("background-button", HTMLButtonElement).onclick = () =>
+  void run(async () => {
+    hideSelectionToolbar();
+    savedBackgrounds = await api.listBackgrounds();
+    syncSavedBackgrounds();
+    syncBackgroundControls();
+    backgroundDialog.showModal();
+  });
 element("background-close", HTMLButtonElement).onclick = () =>
   backgroundDialog.close();
 element("background-form", HTMLFormElement).onsubmit = (event) =>
@@ -1539,11 +1651,21 @@ element("background-form", HTMLFormElement).onsubmit = (event) =>
 async function updateBackgroundImage(
   action: () => Promise<void>,
 ): Promise<void> {
-  backgroundFile.disabled = backgroundClear.disabled = true;
+  backgroundFile.disabled =
+    backgroundClear.disabled =
+    backgroundSaved.disabled =
+    backgroundPrevious.disabled =
+    backgroundNext.disabled =
+      true;
   try {
     await action();
   } finally {
-    backgroundFile.disabled = backgroundClear.disabled = false;
+    backgroundFile.disabled =
+      backgroundClear.disabled =
+      backgroundSaved
+        .disabled =
+        false;
+    syncSavedBackgrounds();
     backgroundFile.value = "";
   }
 }
@@ -1551,18 +1673,65 @@ backgroundFile.onchange = () => {
   const file = backgroundFile.files?.[0];
   if (!file) return;
   void run(
-    () => updateBackgroundImage(() => background.choose(file)),
+    () =>
+      updateBackgroundImage(async () => {
+        const dataURL = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () =>
+            reject(reader.error ?? new Error("无法读取背景图片。"));
+          reader.onload = () =>
+            typeof reader.result === "string"
+              ? resolve(reader.result)
+              : reject(new Error("背景图片格式无效。"));
+          reader.readAsDataURL(file);
+        });
+        await validateBackgroundImage(dataURL);
+        const image = await api.importBackground(file.name, dataURL);
+        savedBackgrounds = await api.listBackgrounds();
+        await showBackground(
+          await saveReaderState(() => api.selectBackground(image.id)),
+        );
+      }),
     backgroundError,
   );
 };
 backgroundClear.onclick = () =>
   void run(
-    () => updateBackgroundImage(() => background.clear()),
+    () =>
+      updateBackgroundImage(async () => {
+        await showBackground(
+          await saveReaderState(() => api.selectBackground(null)),
+        );
+      }),
     backgroundError,
   );
-function applyBackgroundSettings(): void {
+function selectSavedBackground(id: string | null): void {
+  void run(() =>
+    updateBackgroundImage(async () => {
+      await showBackground(
+        await saveReaderState(() => api.selectBackground(id)),
+      );
+    }), backgroundError);
+}
+backgroundSaved.onchange = () =>
+  selectSavedBackground(backgroundSaved.value || null);
+backgroundPrevious.onclick = () => {
+  const index = savedBackgrounds.findIndex((image) =>
+    image.id === currentBackground
+  );
+  if (index > 0) selectSavedBackground(savedBackgrounds[index - 1].id);
+};
+backgroundNext.onclick = () => {
+  const index = savedBackgrounds.findIndex((image) =>
+    image.id === currentBackground
+  );
+  if (index + 1 < savedBackgrounds.length) {
+    selectSavedBackground(savedBackgrounds[index + 1].id);
+  }
+};
+async function applyBackgroundSettings(): Promise<void> {
   try {
-    background.setSettings({
+    const settings = {
       position: backgroundPosition.value,
       size: backgroundSize.value,
       tile: backgroundTile.checked,
@@ -1575,7 +1744,10 @@ function applyBackgroundSettings(): void {
         opacity: backgroundGradientOpacity.valueAsNumber,
         range: backgroundGradientRange.valueAsNumber,
       },
-    });
+    };
+    background.setSettings(
+      await saveReaderState(() => api.setBackgroundSettings(settings)),
+    );
   } finally {
     syncBackgroundControls();
   }
@@ -1597,8 +1769,8 @@ for (
   input.oninput = () => void run(applyBackgroundSettings, backgroundError);
 }
 element("history-button", HTMLButtonElement).onclick = () =>
-  void run(() => {
-    const history = readSearchHistory();
+  void run(async () => {
+    const history = await api.getSearchHistory();
     historyItems.replaceChildren();
     for (const entry of history) {
       const button = document.createElement("button");
@@ -1690,6 +1862,7 @@ progress.oninput = () => {
   ++navigationRequest;
   progressValue.value = progress.value;
   progress.setAttribute("aria-valuetext", `${progress.value}%`);
+  progressTrack.style.setProperty("--reader-progress", `${progress.value}%`);
   clearTimeout(progressTimer);
   progressTimer = setTimeout(seekProgress, 80);
 };
@@ -1807,7 +1980,6 @@ function scheduleResize(): void {
   resizeTimer = setTimeout(() => void run(resizePages), 120);
 }
 const readerSettings = element("reader-settings", HTMLFormElement);
-const readerSettingsKey = "lsearch.reader.settings";
 async function applyReaderSettings(persist = true): Promise<void> {
   if (!readerSettings.reportValidity()) return;
   const font = element("reader-font", HTMLInputElement).value.trim();
@@ -1815,9 +1987,8 @@ async function applyReaderSettings(persist = true): Promise<void> {
   const fontSize = element("reader-font-size", HTMLInputElement).valueAsNumber;
   const compact = element("reader-compact", HTMLInputElement).checked;
   if (persist) {
-    localStorage.setItem(
-      readerSettingsKey,
-      JSON.stringify({ font, fontSize, compact }),
+    await saveReaderState(() =>
+      api.setReaderAppearance({ font, fontSize, compact })
     );
   }
   article.style.fontFamily = `${
@@ -1834,40 +2005,45 @@ readerSettings.onsubmit = (event) => {
   void run(() => applyReaderSettings());
 };
 new ResizeObserver(scheduleResize).observe(article);
+new ResizeObserver(() => void run(renderSearchMinimap)).observe(progressTrack);
 document.fonts.addEventListener("loadingdone", scheduleResize);
 
 await run(renderBookmarks);
 await run(async () => {
   await loadLibrary();
-  const autoSettings = localStorage.getItem(autoReadingKey);
-  if (autoSettings !== null) {
-    autoReadingSettings = validateAutoReadingSettings(JSON.parse(autoSettings));
-    autoReadingMode.value = autoReadingSettings.mode;
-    autoReadingSpeed.value = String(autoReadingSettings.speed);
-  }
-  const stored = localStorage.getItem(readerSettingsKey);
-  if (stored !== null) {
-    const settings: unknown = JSON.parse(stored);
-    if (
-      typeof settings !== "object" || settings === null ||
-      !("font" in settings) || typeof settings.font !== "string" ||
-      !settings.font.trim() ||
-      !("fontSize" in settings) || typeof settings.fontSize !== "number" ||
-      !Number.isInteger(settings.fontSize) ||
-      settings.fontSize < 12 || settings.fontSize > 40 ||
-      !("compact" in settings) || typeof settings.compact !== "boolean"
-    ) {
-      throw new Error("保存的阅读设置无效，请重新选择字体、字号和模式。");
-    }
-    element("reader-font", HTMLInputElement).value = settings.font;
-    element("reader-font-size", HTMLInputElement).value = String(
-      settings.fontSize,
-    );
-    element("reader-compact", HTMLInputElement).checked = settings.compact;
-    await applyReaderSettings(false);
-  }
-  await background.restore();
+  const preferences = await api.getPreferences();
+  autoReadingSettings = preferences.auto;
+  autoReadingMode.value = autoReadingSettings.mode;
+  autoReadingSpeed.value = String(autoReadingSettings.speed);
+  element("reader-font", HTMLInputElement).value = preferences.reader.font;
+  element("reader-font-size", HTMLInputElement).value = String(
+    preferences.reader.fontSize,
+  );
+  element("reader-compact", HTMLInputElement).checked =
+    preferences.reader.compact;
+  await applyReaderSettings(false);
+  background.setSettings(preferences.background);
+  savedBackgrounds = await api.listBackgrounds();
+  await showBackground(
+    preferences.backgroundImage === null
+      ? null
+      : await api.getBackground(preferences.backgroundImage),
+  );
   syncBackgroundControls();
-  if (library?.books.length === 1) await openBook(library.books[0], 0);
+  const savedReading = await api.getReadingState();
+  for (const position of savedReading.positions) {
+    if (!readingPositions.has(position.sha256)) {
+      readingPositions.set(position.sha256, position.offset);
+    }
+  }
+  if (!readingBook) {
+    lastPositionBook = savedReading.lastBook;
+    const lastBook = library?.books.find((book) =>
+      book.sha256 === savedReading.lastBook
+    );
+    const book = lastBook ??
+      (library?.books.length === 1 ? library.books[0] : undefined);
+    if (book) await openBook(book);
+  }
   await document.fonts.ready;
 });

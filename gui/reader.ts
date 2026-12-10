@@ -4,6 +4,29 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export const DEFAULT_READER_APPEARANCE = {
+  font: "QingYuan",
+  fontSize: 19,
+  compact: false,
+};
+
+export function validateReaderAppearance(value: unknown) {
+  if (
+    typeof value !== "object" || value === null ||
+    !("font" in value) || typeof value.font !== "string" ||
+    !value.font.trim() ||
+    !("fontSize" in value) || typeof value.fontSize !== "number" ||
+    !Number.isInteger(value.fontSize) || value.fontSize < 12 ||
+    value.fontSize > 40 ||
+    !("compact" in value) || typeof value.compact !== "boolean"
+  ) throw new Error("阅读设置无效：请选择字体、12–40 px 的字号和紧凑模式。");
+  return {
+    font: value.font.trim(),
+    fontSize: value.fontSize,
+    compact: value.compact,
+  };
+}
+
 export function readingShortcut(
   event: {
     key: string;
@@ -112,6 +135,26 @@ export function searchResultTarget(
   if (absolute < 0 || absolute >= page.total) return;
   const offset = Math.floor(absolute / page.limit) * page.limit;
   return { offset, index: absolute - offset };
+}
+
+export function searchDistribution(
+  ranges: readonly TextRange[],
+  characters: number,
+): number[] {
+  const bins = new Array<number>(512).fill(0);
+  if (!characters) return bins;
+  for (const range of ranges) {
+    const first = Math.max(
+      0,
+      Math.floor(range.start / characters * bins.length),
+    );
+    const last = Math.min(
+      bins.length - 1,
+      Math.ceil(range.end / characters * bins.length) - 1,
+    );
+    for (let index = first; index <= last; index++) bins[index]++;
+  }
+  return bins;
 }
 
 export interface AutoReadingSettings {
@@ -334,25 +377,9 @@ export function validateBackgroundSettings(value: unknown): BackgroundSettings {
   if (!position || !size || typeof tile !== "boolean") {
     throw new Error("背景设置无效：请选择列表中的对齐点、缩放策略和是否平铺。");
   }
-  let gradient = "gradient" in value
+  const gradient = "gradient" in value
     ? value.gradient
     : DEFAULT_BACKGROUND_SETTINGS.gradient;
-  if (
-    typeof gradient === "object" && gradient !== null &&
-    !("color" in gradient) && !("direction" in gradient) &&
-    "start" in gradient && "angle" in gradient &&
-    typeof gradient.angle === "number" &&
-    Number.isInteger(gradient.angle) && gradient.angle >= 0 &&
-    gradient.angle <= 360
-  ) {
-    gradient = {
-      ...gradient,
-      color: gradient.start,
-      direction: BACKGROUND_GRADIENT_DIRECTIONS[
-        Math.round(gradient.angle / 45) % 8
-      ].value,
-    };
-  }
   if (
     typeof gradient !== "object" || gradient === null ||
     !("enabled" in gradient) || typeof gradient.enabled !== "boolean" ||
@@ -430,6 +457,15 @@ export function validatePersonNames(value: unknown): string[] {
       `人名列表格式无效：每项须为非空单行文字，长度至多 ${MAX_RENDER_CHARACTERS} 字符，且各项唯一。`,
     );
   }
+  const aliases = value.flatMap((group) => group.split("/"));
+  if (
+    aliases.some((name) => !name.trim() || name !== name.trim()) ||
+    new Set(aliases).size !== aliases.length
+  ) {
+    throw new Error(
+      "人名列表格式无效：用 / 分隔别名，每个名字须非空且只属于一个人物。",
+    );
+  }
   return value;
 }
 
@@ -477,10 +513,10 @@ export function personNameRanges(
   names: readonly string[],
 ): PersonNameRange[] {
   if (!names.length) return [];
-  if (names.some((name) => !name.length)) {
-    throw new Error("Person names must contain text.");
-  }
-  const pattern = [...names].sort((a, b) => b.length - a.length)
+  validatePersonNames([...names]);
+  const groups = names.map((name) => name.split("/"));
+  const aliases = groups.flat();
+  const pattern = aliases.sort((a, b) => b.length - a.length)
     .map((name) => name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("|");
   const result: PersonNameRange[] = [];
   let unit = 0;
@@ -491,7 +527,7 @@ export function personNameRanges(
     result.push({
       start: offset,
       end,
-      hue: personNameHue(names.indexOf(match[0])),
+      hue: personNameHue(groups.findIndex((group) => group.includes(match[0]))),
     });
     offset = end;
     unit = match.index + match[0].length;

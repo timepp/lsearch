@@ -205,7 +205,13 @@ export function createLibrary(input: string) {
     refresh,
     book,
     books: () => books,
-    open: (book: StoredBook) =>
-      book.seb ? openSEB(book.database) : openDatabase(book.database, true),
+    open: (book: StoredBook, readOnly = true) => {
+      if (!readOnly && !Deno.statSync(book.database).isFile) {
+        throw new Error(`Not a book database: ${book.database}`);
+      }
+      return book.seb
+        ? openSEB(book.database, readOnly)
+        : openDatabase(book.database, readOnly);
+    },
   };
 }

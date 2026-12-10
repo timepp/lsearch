@@ -19,10 +19,14 @@ export interface SEBMetadata {
   characters: number;
 }
 
-export function openSEB(path: string): DatabaseSync {
-  const db = new DatabaseSync(path, { readOnly: true });
+export function openSEB(path: string, readOnly = true): DatabaseSync {
+  if (!readOnly && !Deno.statSync(path).isFile) {
+    throw new Error(`Not an ebook file: ${path}`);
+  }
+  const db = new DatabaseSync(path, { readOnly });
   try {
-    db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; BEGIN");
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    db.exec(readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
     if (
       db.prepare("PRAGMA application_id").get()?.application_id !==
         APPLICATION_ID ||
@@ -40,11 +44,42 @@ export function openSEB(path: string): DatabaseSync {
         `Unsupported semantic ebook search configuration: ${path}`,
       );
     }
+    if (!readOnly) db.exec("COMMIT");
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+export function readBookNames(db: DatabaseSync, contentId: number): string {
+  if (
+    !db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'book_annotations'",
+    ).get()
+  ) return "";
+  const row = db.prepare(
+    "SELECT person_names FROM book_annotations WHERE content_id = ?",
+  ).get(contentId);
+  if (!row) return "";
+  if (typeof row.person_names !== "string") {
+    throw new Error("Invalid book character annotations.");
+  }
+  return row.person_names;
+}
+
+export function writeBookNames(
+  db: DatabaseSync,
+  contentId: number,
+  names: string,
+): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS book_annotations (
+    content_id INTEGER PRIMARY KEY REFERENCES content(id) ON DELETE CASCADE,
+    person_names TEXT NOT NULL
+  )`);
+  db.prepare(`INSERT INTO book_annotations VALUES (?, ?)
+    ON CONFLICT(content_id) DO UPDATE SET person_names = excluded.person_names`)
+    .run(contentId, names);
 }
 
 export function readSEBMetadata(db: DatabaseSync): SEBMetadata {
@@ -168,6 +203,10 @@ export async function indexSEB(
     const index = await openIndex(source, database);
     try {
       const current = index.sources[0];
+      if (existing) {
+        const names = readBookNames(existing, 1);
+        if (names) writeBookNames(index.db, current.id, names);
+      }
       const sameContent = metadata?.sha256 === current.sha256;
       if (existing && sameContent) {
         copySemanticCache(existing, 1, index.db, current.id);
@@ -255,6 +294,8 @@ export function exportSEB(database: string, directory: string): string[] {
           Array.from(source.body).length,
         );
         copySemanticCache(index.db, source.id, db, 1);
+        const people = readBookNames(index.db, source.id);
+        if (people) writeBookNames(db, 1, people);
         db.exec("COMMIT");
       } finally {
         db.close();

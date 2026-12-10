@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { lineStarts, location, openDatabase, openIndex } from "../lsearch.ts";
 import { MODEL } from "../ollama.ts";
 import { semanticSearch } from "../semantic.ts";
-import { exportSEB, openSEB, readSEBMetadata } from "../seb.ts";
+import { exportSEB, indexSEB, openSEB, readSEBMetadata } from "../seb.ts";
 import {
   createAPI,
   PAGE_SIZE,
@@ -86,6 +86,49 @@ function fakeOllama() {
   };
   return { state, restore: () => globalThis.fetch = originalFetch };
 }
+
+Deno.test("person alias groups travel with SEB files and survive export and rebuilt text", async () => {
+  const data = await fixture(["第一章\n张三与三哥见到了李四。"]);
+  const mock = fakeOllama();
+  try {
+    const shared = createAPI(data.database);
+    const book = shared.getLibrary().books[0];
+    const names = ["张三/三哥/张公子", "李四"];
+    assert.deepEqual(shared.getPersonNames(book.id).names, []);
+    shared.setPersonNames(book.id, book.sha256, names);
+    assert.throws(
+      () => shared.setPersonNames(book.id, "0".repeat(64), names),
+      /更新/u,
+    );
+    assert.throws(
+      () => shared.setPersonNames(book.id, book.sha256, ["张三/三哥", "三哥"]),
+      /人名/u,
+    );
+    const [path] = exportSEB(data.database, data.directory);
+    const single = createAPI(path);
+    const stored = single.getLibrary().books[0];
+    assert.deepEqual(single.getPersonNames(stored.id).names, names);
+    const updated = ["张三/三哥", "李四/老李"];
+    single.setPersonNames(stored.id, stored.sha256, updated);
+    const moved = join(data.directory, "moved.seb");
+    Deno.copyFileSync(path, moved);
+    assert.deepEqual(createAPI(moved).getPersonNames(1).names, updated);
+    assert.equal(single.getBook(stored.id).sha256, stored.sha256);
+    Deno.writeTextFileSync(
+      data.files[0],
+      "第一章\n张三与三哥见到了李四。\n第二章\n老李来了。",
+    );
+    await indexSEB(data.files[0]);
+    const rebuilt = createAPI(path);
+    assert.deepEqual(rebuilt.getPersonNames(1).names, updated);
+    assert.notEqual(rebuilt.getBook(1).sha256, stored.sha256);
+    rebuilt.setPersonNames(1, rebuilt.getLibrary().books[0].sha256, []);
+    assert.deepEqual(createAPI(path).getPersonNames(1).names, []);
+  } finally {
+    mock.restore();
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
 
 Deno.test("SEB exports preserve text and every vector without changing the source or overwriting files", async () => {
   const data = await fixture([
@@ -431,14 +474,27 @@ Deno.test("GUI result pagination and empty books retain exact boundaries", async
     assert.equal(first.results.length, 50);
     assert.equal(second.results.length, 5);
     assert.ok(first.results.at(-1)!.start < second.results[0].start);
+    assert.equal(first.distributions.length, 1);
+    const distribution = first.distributions[0];
+    assert.equal(distribution.total, 55);
+    const characters = api.getLibrary().books.find((book) =>
+      book.id === distribution.contentId
+    )!.characters;
+    for (const match of second.results) {
+      const bin = Math.floor(
+        match.start / characters * distribution.bins.length,
+      );
+      assert.ok(distribution.bins[bin] > 0);
+    }
+    assert.ok(distribution.bins.slice(-10).some(Boolean));
+    assert.deepEqual(second.distributions, first.distributions);
     const empty = api.getLibrary().books.find((book) => book.characters === 0)!;
     assert.equal(empty.pages, 1);
     assert.equal(api.getPage(empty.id, 1).text, "");
     assert.equal(api.getExcerpt(empty.id, 0, 100).text, "");
-    assert.equal(
-      (await api.search({ ...keyword, contentId: empty.id })).total,
-      0,
-    );
+    const noMatches = await api.search({ ...keyword, contentId: empty.id });
+    assert.equal(noMatches.total, 0);
+    assert.deepEqual(noMatches.distributions, []);
     await assert.rejects(
       () => api.search({ ...keyword, offset: -1 }),
       /offset/u,
@@ -451,6 +507,42 @@ Deno.test("GUI result pagination and empty books retain exact boundaries", async
     assert.throws(() => createAPI(missing));
     assert.equal(Deno.statSync(data.database).isFile, true);
     assert.throws(() => Deno.statSync(missing), Deno.errors.NotFound);
+  } finally {
+    Deno.removeSync(data.directory, { recursive: true });
+  }
+});
+
+Deno.test("search distributions use every book's Unicode offsets and respect scope", async () => {
+  const data = await fixture([
+    "😀".repeat(999) + "命中",
+    "命中" + "尾".repeat(999),
+    "甲" + "。".repeat(20) + "乙",
+  ]);
+  try {
+    const api = createAPI(data.database);
+    const books = api.getLibrary().books;
+    const all = await api.search(keyword);
+    assert.equal(all.distributions.length, 2);
+    for (const distribution of all.distributions) {
+      const book = books.find((book) => book.id === distribution.contentId)!;
+      assert.equal(distribution.sha256, book.sha256);
+      assert.equal(distribution.total, 1);
+      const atEnd = api.getBook(book.id).text.startsWith("😀");
+      assert.equal(distribution.bins[0], atEnd ? 0 : 1);
+      assert.equal(distribution.bins.at(-1), atEnd ? 1 : 0);
+    }
+    const scoped = await api.search({ ...keyword, contentId: books[0].id });
+    assert.deepEqual(
+      scoped.distributions,
+      all.distributions.filter((entry) => entry.contentId === books[0].id),
+    );
+    const quote = await api.search({ ...keyword, mode: "quote" });
+    assert.deepEqual(quote.distributions, all.distributions);
+    const nearby = await api.search({ ...keyword, query: "甲 乙" });
+    assert.equal(nearby.distributions.length, 1);
+    assert.equal(nearby.distributions[0].bins[0], 1);
+    assert.equal(nearby.distributions[0].bins[256], 0);
+    assert.equal(nearby.distributions[0].bins.at(-1), 1);
   } finally {
     Deno.removeSync(data.directory, { recursive: true });
   }

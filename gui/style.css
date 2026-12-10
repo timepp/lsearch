@@ -257,6 +257,21 @@ h1 span {
 #background-form {
   overflow: auto;
 }
+.saved-background-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.saved-background-controls select {
+  flex: 1;
+  min-width: 0;
+}
+.background-preview {
+  width: 100%;
+  max-height: 130px;
+  object-fit: contain;
+  border-radius: 6px;
+}
 .search-form > .hint {
   white-space: nowrap;
   overflow: hidden;
@@ -492,11 +507,6 @@ h1 span {
 .reader-settings select {
   padding: 4px 6px;
 }
-.reader-setting-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
 .paragraph-separator {
   color: #2675c9;
   text-shadow: none;
@@ -608,14 +618,53 @@ mark {
   align-items: center;
   font-size: 12px;
 }
-.progress-control > input {
+.progress-track {
+  position: relative;
   flex: 1;
-  width: 0;
+  min-width: 40px;
+  height: 28px;
+}
+.search-minimap {
+  position: absolute;
+  inset: 3px 7px;
+  width: calc(100% - 14px);
+  height: 22px;
+  pointer-events: none;
+}
+#progress {
+  position: relative;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 28px;
+  margin: 0;
   padding: 0;
   border: 0;
   background: transparent;
-  accent-color: #315d4e;
   cursor: pointer;
+}
+#progress::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(
+    to right,
+    #315d4e70 var(--reader-progress, 0%),
+    #a3b6a24d var(--reader-progress, 0%)
+  );
+}
+#progress::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 22px;
+  margin-top: -8px;
+  border: 2px solid #fffefa;
+  border-radius: 5px;
+  background: #315d4e;
+  box-shadow: 0 0 2px #293d39;
+}
+#progress:disabled {
+  opacity: .4;
+  cursor: default;
 }
 .progress-entry {
   display: flex;
@@ -628,9 +677,6 @@ mark {
   width: 72px;
   padding: 3px 4px;
   text-align: right;
-}
-.reader-footer > .hint {
-  font-size: 10px;
 }
 @media (max-width: 850px) {
   body {

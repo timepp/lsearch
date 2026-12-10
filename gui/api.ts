@@ -2,15 +2,21 @@ import { Buffer } from "node:buffer";
 import { type Index, type TextRange } from "../lsearch.ts";
 import { createLibrary, searchLibrary, type StoredBook } from "../library.ts";
 import { ensureOllama } from "../ollama.ts";
+import { readBookNames, writeBookNames } from "../seb.ts";
+import { createReaderStorage } from "./storage.ts";
 import {
   CLIENT_BOOK_LIMIT,
+  formatPersonNames,
   PAGE_SIZE,
   pageForOffset,
+  parsePersonNames,
   positiveInteger,
   prepareBook,
   type PreparedBook,
+  searchDistribution,
   sliceExcerpt,
   slicePage,
+  validatePersonNames,
 } from "./reader.ts";
 
 export { PAGE_SIZE, pageForOffset } from "./reader.ts";
@@ -67,7 +73,16 @@ export interface SearchResult extends TextRange {
   score?: number;
 }
 
-export function createAPI(database: string) {
+export interface SearchDistribution {
+  contentId: number;
+  sha256: string;
+  total: number;
+  bins: number[];
+}
+
+export type { ReadingPosition } from "./storage.ts";
+
+export function createAPI(database: string, dataDirectory?: string) {
   const library = createLibrary(database);
   const { path } = library;
   let cachedBook:
@@ -126,6 +141,38 @@ export function createAPI(database: string) {
   }
 
   return {
+    ...createReaderStorage(dataDirectory),
+    getPersonNames(contentId: number) {
+      const stored = library.book(contentId);
+      const db = library.open(stored);
+      try {
+        if (content(db, stored).sha256 !== stored.sha256) {
+          throw new Error("书籍内容已更新，请刷新书库。");
+        }
+        return {
+          sha256: stored.sha256,
+          names: parsePersonNames(readBookNames(db, stored.contentId)),
+        };
+      } finally {
+        db.close();
+      }
+    },
+    setPersonNames(contentId: number, sha256: string, value: unknown) {
+      const names = validatePersonNames(value);
+      const stored = library.book(contentId);
+      const db = library.open(stored, false);
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        if (content(db, stored).sha256 !== sha256) {
+          throw new Error("书籍内容已更新，请刷新后重新编辑人名。");
+        }
+        writeBookNames(db, stored.contentId, formatPersonNames(names));
+        db.exec("COMMIT");
+        return names;
+      } finally {
+        db.close();
+      }
+    },
     getLibrary(pageSize = PAGE_SIZE) {
       positiveInteger(pageSize, "Page size");
       return {
@@ -213,6 +260,30 @@ export function createAPI(database: string) {
       const opened = performance.now();
       const matches = await searchLibrary(library, options);
       const searched = performance.now();
+      const grouped = new Map<number, { total: number; ranges: TextRange[] }>();
+      for (const match of matches) {
+        let group = grouped.get(match.source.id);
+        if (!group) {
+          group = { total: 0, ranges: [] };
+          grouped.set(match.source.id, group);
+        }
+        group.total++;
+        for (const range of match.occurrences ?? [match]) {
+          group.ranges.push(range);
+        }
+      }
+      const distributions: SearchDistribution[] = Array.from(
+        grouped,
+        ([contentId, { total, ranges }]) => {
+          const book = library.book(contentId);
+          return {
+            contentId,
+            sha256: book.sha256,
+            total,
+            bins: searchDistribution(ranges, book.characters),
+          };
+        },
+      );
       const pageMatches = matches.slice(
         options.offset,
         options.offset + RESULTS_PER_PAGE,
@@ -258,6 +329,7 @@ export function createAPI(database: string) {
       });
       return {
         results,
+        distributions,
         total: matches.length,
         offset: options.offset,
         limit: RESULTS_PER_PAGE,

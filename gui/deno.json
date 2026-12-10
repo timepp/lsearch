@@ -8,6 +8,6 @@
     "lib": ["deno.ns", "dom", "dom.iterable", "esnext"]
   },
   "tasks": {
-    "check": "deno check main.ts ui.ts api_test.ts reader_test.ts"
+    "check": "deno check main.ts ui.ts api_test.ts reader_test.ts storage_test.ts"
   }
 }
