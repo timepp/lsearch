@@ -153,7 +153,24 @@ export const BACKGROUND_GRADIENT_DIRECTIONS = [
   { value: "outside-in", label: "四周 → 中心" },
 ] as const;
 
+export const BACKGROUND_POSITIONS = [
+  { value: "left top", label: "左上" },
+  { value: "right top", label: "右上" },
+  { value: "left bottom", label: "左下" },
+  { value: "right bottom", label: "右下" },
+  { value: "center", label: "中心" },
+] as const;
+
+export const BACKGROUND_SIZES = [
+  { value: "auto", label: "原始尺寸" },
+  { value: "contain", label: "完整显示" },
+  { value: "cover", label: "铺满区域" },
+] as const;
+
 export interface BackgroundSettings {
+  position: typeof BACKGROUND_POSITIONS[number]["value"];
+  size: typeof BACKGROUND_SIZES[number]["value"];
+  tile: boolean;
   blur: number;
   softness: number;
   gradient: {
@@ -166,6 +183,9 @@ export interface BackgroundSettings {
 }
 
 export const DEFAULT_BACKGROUND_SETTINGS: Readonly<BackgroundSettings> = {
+  position: "center",
+  size: "cover",
+  tile: false,
   blur: 4,
   softness: 75,
   gradient: {
@@ -189,6 +209,20 @@ export function validateBackgroundSettings(value: unknown): BackgroundSettings {
     throw new Error(
       "背景设置无效：模糊须为 0–20 px 的整数，柔化须为 0–100% 的整数。",
     );
+  }
+  const position = BACKGROUND_POSITIONS.find((option) =>
+    option.value ===
+      ("position" in value
+        ? value.position
+        : DEFAULT_BACKGROUND_SETTINGS.position)
+  );
+  const size = BACKGROUND_SIZES.find((option) =>
+    option.value ===
+      ("size" in value ? value.size : DEFAULT_BACKGROUND_SETTINGS.size)
+  );
+  const tile = "tile" in value ? value.tile : DEFAULT_BACKGROUND_SETTINGS.tile;
+  if (!position || !size || typeof tile !== "boolean") {
+    throw new Error("背景设置无效：请选择列表中的对齐点、缩放策略和是否平铺。");
   }
   let gradient = "gradient" in value
     ? value.gradient
@@ -237,6 +271,9 @@ export function validateBackgroundSettings(value: unknown): BackgroundSettings {
     throw new Error("渐变设置无效：渐变范围须为 10–100% 的整数。");
   }
   return {
+    position: position.value,
+    size: size.value,
+    tile,
     blur: value.blur,
     softness: value.softness,
     gradient: {

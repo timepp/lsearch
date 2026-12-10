@@ -199,11 +199,13 @@ Deno.test("bookmarks restore quotes and optional notes independently of source l
 
 Deno.test("reading background validates blur and softness settings before persistence", () => {
   assert.deepEqual(validateBackgroundSettings({ blur: 0, softness: 100 }), {
+    ...DEFAULT_BACKGROUND_SETTINGS,
     blur: 0,
     softness: 100,
     gradient: DEFAULT_BACKGROUND_SETTINGS.gradient,
   });
   assert.deepEqual(validateBackgroundSettings({ blur: 20, softness: 0 }), {
+    ...DEFAULT_BACKGROUND_SETTINGS,
     blur: 20,
     softness: 0,
     gradient: DEFAULT_BACKGROUND_SETTINGS.gradient,
@@ -229,6 +231,7 @@ Deno.test("reading background validates custom gradients and preserves disabled 
     for (const { value: direction } of BACKGROUND_GRADIENT_DIRECTIONS) {
       for (const opacity of [0, 30, 100]) {
         const settings = {
+          ...DEFAULT_BACKGROUND_SETTINGS,
           blur: 4,
           softness: 75,
           gradient: {
@@ -261,6 +264,54 @@ Deno.test("reading background validates custom gradients and preserves disabled 
     assert.throws(
       () => validateBackgroundSettings({ blur: 4, softness: 75, gradient }),
       /渐变设置/u,
+    );
+  }
+});
+
+Deno.test("reading background validates image layout and restores missing layout defaults", () => {
+  const saved = { blur: 4, softness: 75 };
+  assert.deepEqual(
+    validateBackgroundSettings(saved),
+    DEFAULT_BACKGROUND_SETTINGS,
+  );
+  for (
+    const position of [
+      "left top",
+      "right top",
+      "left bottom",
+      "right bottom",
+      "center",
+    ]
+  ) {
+    for (const size of ["auto", "contain", "cover"]) {
+      for (const tile of [false, true]) {
+        const settings = {
+          ...DEFAULT_BACKGROUND_SETTINGS,
+          position,
+          size,
+          tile,
+        };
+        assert.deepEqual(validateBackgroundSettings(settings), settings);
+      }
+    }
+  }
+  for (
+    const layout of [
+      { position: "top" },
+      { position: null },
+      { position: undefined },
+      { size: "stretch" },
+      { size: null },
+      { size: undefined },
+      { tile: "true" },
+      { tile: 1 },
+      { tile: null },
+      { tile: undefined },
+    ]
+  ) {
+    assert.throws(
+      () => validateBackgroundSettings({ ...saved, ...layout }),
+      /背景设置/u,
     );
   }
 });

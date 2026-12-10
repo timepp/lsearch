@@ -12,6 +12,8 @@ import type {
 import {
   type AutoReadingSettings,
   BACKGROUND_GRADIENT_DIRECTIONS,
+  BACKGROUND_POSITIONS,
+  BACKGROUND_SIZES,
   type Bookmark,
   type Chapter,
   chapterIndexAtOffset,
@@ -119,7 +121,7 @@ document.body.innerHTML = `
     </form>
     <div id="reading-area" class="reading-area">
       <div id="reading-background" class="reading-background" aria-hidden="true">
-        <img id="reading-background-image" alt="" draggable="false" hidden>
+        <div id="reading-background-image" class="reading-background-image" hidden></div>
       </div>
       <article id="page-text" class="page-text" aria-label="书籍正文">
         <div class="welcome"><span>书中有你想找的答案。</span><p>关键词检索 · 语义搜索 · 本地缓存阅读</p></div>
@@ -177,6 +179,29 @@ document.body.innerHTML = `
       </header>
       <label for="background-file">选择本地图片</label>
       <input id="background-file" type="file" accept="image/*">
+      <label class="background-option">对齐点
+        <select id="background-position">
+          ${
+  BACKGROUND_POSITIONS.map(({ value, label }) =>
+    `<option value="${value}"${
+      value === DEFAULT_BACKGROUND_SETTINGS.position ? " selected" : ""
+    }>${label}</option>`
+  ).join("")
+}
+        </select>
+      </label>
+      <label class="background-option">缩放策略
+        <select id="background-size">
+          ${
+  BACKGROUND_SIZES.map(({ value, label }) =>
+    `<option value="${value}"${
+      value === DEFAULT_BACKGROUND_SETTINGS.size ? " selected" : ""
+    }>${label}</option>`
+  ).join("")
+}
+        </select>
+      </label>
+      <label><input id="background-tile" type="checkbox">平铺</label>
       <label class="background-option">模糊
         <input id="background-blur" type="range" min="0" max="20" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.blur}">
         <output id="background-blur-value" for="background-blur">${DEFAULT_BACKGROUND_SETTINGS.blur} px</output>
@@ -210,7 +235,7 @@ document.body.innerHTML = `
         <input id="background-gradient-range" type="range" min="10" max="100" step="1" value="${DEFAULT_BACKGROUND_SETTINGS.gradient.range}">
         <output id="background-gradient-range-value" for="background-gradient-range">${DEFAULT_BACKGROUND_SETTINGS.gradient.range}%</output>
       </label>
-      <p class="hint">图片和设置保存在本机浏览器，重新打开后自动恢复。柔化降低图片对比度；色调沿所选方向从颜色渐隐到透明，与纯色背景或图片混合。强度控制混合比例；渐变范围越小，着色越集中，过渡越快。</p>
+      <p class="hint">图片和设置保存在本机浏览器，重新打开后自动恢复。原始尺寸保持图片大小；完整显示等比缩放到整张图可见；铺满区域等比缩放到覆盖阅读区，超出部分裁剪。平铺从对齐点重复图片。柔化降低图片对比度；色调沿所选方向从颜色渐隐到透明，与纯色背景或图片混合。强度控制混合比例；渐变范围越小，着色越集中，过渡越快。</p>
       <div id="background-error" class="notice" role="status" aria-live="polite"></div>
       <button id="background-clear" type="button">清除图片</button>
     </form>
@@ -251,6 +276,9 @@ const bookmarksKey = "lsearch.bookmarks";
 let editingQuote: string | undefined;
 const backgroundDialog = element("background-dialog", HTMLDialogElement);
 const backgroundFile = element("background-file", HTMLInputElement);
+const backgroundPosition = element("background-position", HTMLSelectElement);
+const backgroundSize = element("background-size", HTMLSelectElement);
+const backgroundTile = element("background-tile", HTMLInputElement);
 const backgroundBlur = element("background-blur", HTMLInputElement);
 const backgroundSoftness = element("background-softness", HTMLInputElement);
 const backgroundGradientEnabled = element(
@@ -277,7 +305,7 @@ const backgroundError = element("background-error", HTMLDivElement);
 const backgroundClear = element("background-clear", HTMLButtonElement);
 const background = new ReadingBackground(
   element("reading-background", HTMLDivElement),
-  element("reading-background-image", HTMLImageElement),
+  element("reading-background-image", HTMLDivElement),
 );
 let editingBook: Book | undefined;
 const searchHistoryKey = "lsearch.search.history";
@@ -1190,6 +1218,9 @@ element("person-names-form", HTMLFormElement).onsubmit = (event) => {
   }, personNamesError);
 };
 function syncBackgroundControls(): void {
+  backgroundPosition.value = background.settings.position;
+  backgroundSize.value = background.settings.size;
+  backgroundTile.checked = background.settings.tile;
   backgroundBlur.value = String(background.settings.blur);
   backgroundSoftness.value = String(background.settings.softness);
   element("background-blur-value", HTMLOutputElement).value =
@@ -1250,9 +1281,12 @@ backgroundClear.onclick = () =>
     () => updateBackgroundImage(() => background.clear()),
     backgroundError,
   );
-function applyBackgroundFilters(): void {
+function applyBackgroundSettings(): void {
   try {
-    background.setFilters({
+    background.setSettings({
+      position: backgroundPosition.value,
+      size: backgroundSize.value,
+      tile: backgroundTile.checked,
       blur: backgroundBlur.valueAsNumber,
       softness: backgroundSoftness.valueAsNumber,
       gradient: {
@@ -1269,6 +1303,9 @@ function applyBackgroundFilters(): void {
 }
 for (
   const input of [
+    backgroundPosition,
+    backgroundSize,
+    backgroundTile,
     backgroundBlur,
     backgroundSoftness,
     backgroundGradientEnabled,
@@ -1278,7 +1315,7 @@ for (
     backgroundGradientRange,
   ]
 ) {
-  input.oninput = () => void run(applyBackgroundFilters, backgroundError);
+  input.oninput = () => void run(applyBackgroundSettings, backgroundError);
 }
 element("history-button", HTMLButtonElement).onclick = () =>
   void run(() => {

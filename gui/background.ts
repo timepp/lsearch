@@ -65,13 +65,16 @@ export class ReadingBackground {
 
   constructor(
     private readonly layer: HTMLElement,
-    private readonly image: HTMLImageElement,
+    private readonly image: HTMLElement,
   ) {
-    this.applyFilters(this.settings);
+    this.applySettings(this.settings);
   }
 
-  private applyFilters(settings: Readonly<BackgroundSettings>): void {
+  private applySettings(settings: Readonly<BackgroundSettings>): void {
     this.settings = settings;
+    this.image.style.backgroundPosition = settings.position;
+    this.image.style.backgroundSize = settings.size;
+    this.image.style.backgroundRepeat = settings.tile ? "repeat" : "no-repeat";
     this.layer.style.setProperty(
       "--reading-background-blur",
       `${settings.blur}px`,
@@ -93,7 +96,7 @@ export class ReadingBackground {
 
   private show(url: string): void {
     const previous = this.url;
-    this.image.src = url;
+    this.image.style.backgroundImage = `url("${url}")`;
     this.url = url;
     this.image.hidden = false;
     if (previous) URL.revokeObjectURL(previous);
@@ -101,7 +104,7 @@ export class ReadingBackground {
 
   async restore(): Promise<void> {
     const stored = localStorage.getItem(settingsKey);
-    this.applyFilters(
+    this.applySettings(
       stored === null
         ? DEFAULT_BACKGROUND_SETTINGS
         : validateBackgroundSettings(JSON.parse(stored)),
@@ -137,17 +140,17 @@ export class ReadingBackground {
     }
   }
 
-  setFilters(settings: unknown): void {
+  setSettings(settings: unknown): void {
     const validated = validateBackgroundSettings(settings);
     localStorage.setItem(settingsKey, JSON.stringify(validated));
-    this.applyFilters(validated);
+    this.applySettings(validated);
   }
 
   async clear(): Promise<void> {
     ++this.generation;
     await backgroundStore("readwrite", (store) => store.delete("current"));
     this.image.hidden = true;
-    this.image.removeAttribute("src");
+    this.image.style.removeProperty("background-image");
     if (this.url) URL.revokeObjectURL(this.url);
     this.url = undefined;
   }

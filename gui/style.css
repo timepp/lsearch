@@ -427,13 +427,9 @@ h1 span {
   overflow: hidden;
   pointer-events: none;
 }
-.reading-background img {
+.reading-background-image {
   position: absolute;
-  top: -40px;
-  left: -40px;
-  width: calc(100% + 80px);
-  height: calc(100% + 80px);
-  object-fit: cover;
+  inset: 0;
   filter: blur(var(--reading-background-blur));
   opacity: calc(1 - var(--reading-background-softness));
 }
