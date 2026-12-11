@@ -7,8 +7,7 @@
       "command": "deno",
       "args": [
         "task",
-        "gui",
-        "${env:OneDriveConsumer}\\fun\\novel\\col"
+        "novel"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

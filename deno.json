@@ -4,6 +4,7 @@
     "lsearch": "deno run -A lsearch.ts",
     "check": "deno check lsearch.ts lsearch_test.ts semantic_test.ts ollama_test.ts seb.ts && deno task --config gui/deno.json check",
     "gui": "deno run -A lsearch.ts gui",
+    "novel": "deno task gui \"$OneDriveConsumer\\fun\\novel\\col\"",
     "test": "deno test --allow-read --allow-write --allow-run=deno",
     "lint": "deno lint",
     "fmt": "deno fmt"

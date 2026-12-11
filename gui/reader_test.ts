@@ -20,6 +20,7 @@ import {
   ReadingPacer,
   ReadingScrollMotion,
   readingShortcut,
+  resolveTheme,
   searchDistribution,
   searchResultTarget,
   searchStart,
@@ -31,6 +32,13 @@ import {
   validatePersonNames,
   viewportPageSize,
 } from "./reader.ts";
+
+Deno.test("system theme follows the OS while explicit themes keep the user's choice", () => {
+  assert.equal(resolveTheme("system", true), "dark");
+  assert.equal(resolveTheme("system", false), "light");
+  assert.equal(resolveTheme("light", true), "light");
+  assert.equal(resolveTheme("dark", false), "dark");
+});
 
 Deno.test("search distributions preserve density, interval ends and whole-file coordinates", () => {
   const bins = searchDistribution([

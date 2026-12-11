@@ -153,7 +153,7 @@ export class ViewportReader {
       if (person) {
         const name = document.createElement("span");
         name.className = "person-name";
-        name.style.color = `hsl(${person.hue} 65% 35%)`;
+        name.style.setProperty("--person-hue", String(person.hue));
         name.append(child);
         child = name;
       }

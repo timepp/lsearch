@@ -11,6 +11,7 @@ import {
   validateBackgroundSettings,
   validateBookmarks,
   validateReaderAppearance,
+  validateTheme,
 } from "./reader.ts";
 
 export const READER_DATA_DIRECTORY = fileURLToPath(
@@ -54,6 +55,7 @@ function writeAtomic(path: string, bytes: Uint8Array): void {
 }
 
 const defaults = {
+  theme: "light" as const,
   reader: DEFAULT_READER_APPEARANCE,
   auto: DEFAULT_AUTO_READING,
   background: DEFAULT_BACKGROUND_SETTINGS,
@@ -74,6 +76,7 @@ function preferences(value: unknown) {
     !("backgroundImage" in value)
   ) throw new Error("全局阅读设置格式无效，请检查 data 中的 settings.json。");
   return {
+    theme: "theme" in value ? validateTheme(value.theme) : defaults.theme,
     reader: validateReaderAppearance(value.reader),
     auto: validateAutoReadingSettings(value.auto),
     background: validateBackgroundSettings(value.background),
@@ -201,6 +204,13 @@ export function createReaderStorage(directory = READER_DATA_DIRECTORY) {
       return database(() => {
         savePreferences({ ...getPreferences(), reader });
         return reader;
+      });
+    },
+    setTheme(value: unknown) {
+      const theme = validateTheme(value);
+      return database(() => {
+        savePreferences({ ...getPreferences(), theme });
+        return theme;
       });
     },
     setAutoReading(value: unknown) {

@@ -8,6 +8,7 @@ Deno.test("global reader preferences persist by section and invalid writes prese
   try {
     const first = createReaderStorage(directory);
     const second = createReaderStorage(directory);
+    first.setTheme("dark");
     first.setReaderAppearance({ font: "SimSun", fontSize: 24, compact: true });
     second.setAutoReading({ mode: "scroll", speed: 450 });
     first.setBackgroundSettings({
@@ -24,17 +25,44 @@ Deno.test("global reader preferences persist by section and invalid writes prese
     assert.deepEqual(stored.auto, { mode: "scroll", speed: 450 });
     assert.equal(stored.background.position, "right bottom");
     assert.equal(stored.background.tile, true);
+    assert.equal(stored.theme, "dark");
+    second.setTheme("system");
+    assert.equal(first.getPreferences().theme, "system");
     const path = join(directory, "settings.json");
     const before = Deno.readFileSync(path);
     assert.throws(() =>
       first.setReaderAppearance({ font: "", fontSize: 80, compact: true })
     );
     assert.throws(() => first.setAutoReading({ mode: "scroll", speed: 0 }));
+    for (const value of ["invalid", "", null, true, {}]) {
+      assert.throws(() => first.setTheme(value), /主题/u);
+    }
     assert.deepEqual(Deno.readFileSync(path), before);
     Deno.writeTextFileSync(path, "{");
     assert.throws(() => second.getPreferences());
     assert.throws(() => second.setAutoReading({ mode: "page", speed: 300 }));
     assert.equal(Deno.readTextFileSync(path), "{");
+  } finally {
+    Deno.removeSync(directory, { recursive: true });
+  }
+});
+
+Deno.test("settings without a theme open in light mode and malformed saved themes are reported", () => {
+  const directory = Deno.makeTempDirSync({ prefix: "lsearch-theme-" });
+  try {
+    const store = createReaderStorage(directory);
+    const { theme: _theme, ...preferences } = store.getPreferences();
+    const path = join(directory, "settings.json");
+    Deno.writeTextFileSync(path, JSON.stringify(preferences));
+    assert.equal(store.getPreferences().theme, "light");
+    store.setTheme("dark");
+    assert.deepEqual(store.getPreferences(), { ...preferences, theme: "dark" });
+    Deno.writeTextFileSync(
+      path,
+      JSON.stringify({ ...preferences, theme: null }),
+    );
+    assert.throws(() => store.getPreferences(), /主题/u);
+    assert.throws(() => store.setTheme("light"), /主题/u);
   } finally {
     Deno.removeSync(directory, { recursive: true });
   }

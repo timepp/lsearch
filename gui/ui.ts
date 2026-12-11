@@ -32,10 +32,13 @@ import {
   type PreparedBook,
   ReadingPacer,
   readingShortcut,
+  resolveTheme,
   searchResultTarget,
   searchStart,
   sliceExcerpt,
+  type Theme,
   validateAutoReadingSettings,
+  validateTheme,
 } from "./reader.ts";
 
 const api = createClient<BackendAPI>();
@@ -105,6 +108,7 @@ document.body.innerHTML = `
       <button id="auto-reading-toggle" type="button" title="Space" aria-pressed="false" disabled>开始自动阅读</button>
       <button id="edit-person-names" type="button" aria-haspopup="dialog" aria-controls="person-editor" disabled>编辑人名</button>
       <button id="reader-settings-button" type="button" aria-haspopup="dialog" aria-controls="reader-settings-dialog">阅读设置</button>
+      <button id="theme-toggle" type="button" aria-pressed="false" disabled>夜间模式</button>
       <button id="shortcuts-button" type="button" title="?" aria-haspopup="dialog" aria-controls="shortcuts-dialog">快捷键</button>
     </div>
     <div id="reading-area" class="reading-area">
@@ -136,6 +140,13 @@ document.body.innerHTML = `
       <button id="reader-settings-close" type="button">关闭</button>
     </header>
     <div class="reader-settings-content">
+      <label class="theme-setting">主题
+        <select id="theme" disabled>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+          <option value="system">跟随系统</option>
+        </select>
+      </label>
       <form id="reader-settings" class="dialog-form reader-settings" aria-label="阅读排版">
         <label>字体 <input id="reader-font" list="reader-fonts" value="QingYuan" required aria-label="正文字体"></label>
         <datalist id="reader-fonts">
@@ -325,6 +336,10 @@ const readerSettingsDialog = element(
   "reader-settings-dialog",
   HTMLDialogElement,
 );
+const themeSelect = element("theme", HTMLSelectElement);
+const themeToggle = element("theme-toggle", HTMLButtonElement);
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+let theme: Theme = "light";
 let readingChapters: readonly Chapter[] = [];
 let activeChapter: HTMLButtonElement | undefined;
 const results = element("results", HTMLDivElement);
@@ -505,11 +520,14 @@ function renderSearchMinimap(): void {
   if (!context) throw new Error("无法绘制搜索结果分布。");
   if (!distribution || !width || !height) return;
   context.scale(devicePixelRatio, devicePixelRatio);
+  const color = getComputedStyle(document.documentElement).getPropertyValue(
+    "--search-density",
+  ).trim();
   const maximum = Math.max(...distribution.bins);
   for (const [index, count] of distribution.bins.entries()) {
     if (!count) continue;
     const density = Math.log1p(count) / Math.log1p(maximum);
-    context.fillStyle = `rgba(187, 112, 22, ${0.35 + density * 0.6})`;
+    context.fillStyle = `rgba(${color}, ${0.35 + density * 0.6})`;
     context.fillRect(
       index / distribution.bins.length * width,
       0,
@@ -2021,14 +2039,50 @@ readerSettings.onsubmit = (event) => {
   event.preventDefault();
   void run(() => applyReaderSettings());
 };
+
+function applyTheme(): void {
+  const resolved = resolveTheme(theme, systemTheme.matches);
+  document.documentElement.dataset.theme = resolved;
+  themeSelect.value = theme;
+  themeToggle.setAttribute("aria-pressed", String(resolved === "dark"));
+  themeToggle.title = resolved === "dark" ? "切换至浅色模式" : "切换至深色模式";
+  renderSearchMinimap();
+}
+
+async function changeTheme(value: unknown): Promise<void> {
+  const selected = validateTheme(value);
+  themeSelect.disabled = themeToggle.disabled = true;
+  try {
+    theme = await saveReaderState(() => api.setTheme(selected));
+    applyTheme();
+  } finally {
+    themeSelect.value = theme;
+    themeSelect.disabled = themeToggle.disabled = false;
+  }
+}
+
+themeSelect.onchange = () => void run(() => changeTheme(themeSelect.value));
+themeToggle.onclick = () =>
+  void run(() =>
+    changeTheme(
+      resolveTheme(theme, systemTheme.matches) === "dark" ? "light" : "dark",
+    )
+  );
+systemTheme.addEventListener("change", () => {
+  if (theme === "system") void run(applyTheme);
+});
+
 new ResizeObserver(scheduleResize).observe(article);
 new ResizeObserver(() => void run(renderSearchMinimap)).observe(progressTrack);
 document.fonts.addEventListener("loadingdone", scheduleResize);
 
 await run(renderBookmarks);
 await run(async () => {
-  await loadLibrary();
   const preferences = await api.getPreferences();
+  theme = preferences.theme;
+  applyTheme();
+  themeSelect.disabled = themeToggle.disabled = false;
+  await loadLibrary();
   autoReadingSettings = preferences.auto;
   autoReadingMode.value = autoReadingSettings.mode;
   autoReadingSpeed.value = String(autoReadingSettings.speed);

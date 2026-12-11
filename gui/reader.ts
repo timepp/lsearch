@@ -4,6 +4,19 @@ export const PAGE_SIZE = 2000;
 export const CLIENT_BOOK_LIMIT = 10 * 1024 * 1024;
 export const MAX_RENDER_CHARACTERS = 32_768;
 
+export type Theme = "light" | "dark" | "system";
+
+export function validateTheme(value: unknown): Theme {
+  if (value !== "light" && value !== "dark" && value !== "system") {
+    throw new Error("主题无效：请选择浅色、深色或跟随系统。");
+  }
+  return value;
+}
+
+export function resolveTheme(theme: Theme, prefersDark: boolean) {
+  return theme === "system" ? prefersDark ? "dark" : "light" : theme;
+}
+
 export const DEFAULT_READER_APPEARANCE = {
   font: "QingYuan",
   fontSize: 19,
